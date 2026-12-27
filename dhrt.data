@@ -1,0 +1,3811 @@
+#version 330
+// Was alle Szenen teilen: Angaben vom Programm, Rauschen, Nebel, der Wal und
+// der Uebergang durch Licht. main.dh setzt diesen Text vor jede Szene.
+in vec2 fragTexCoord;
+uniform sampler2D texture0;
+uniform vec2 resolution;
+uniform float time;      // Sekunden Musik
+uniform float takt;      // Takte, mit Nachkommastellen
+uniform float fort;      // 0..1 durch die Szene
+uniform float kick;      // Huellkurve der Bassdrum
+uniform float puls;      // Huellkurve des Basses
+uniform float ton;       // Thema: 1 auf dem Anschlag, klingt ab
+uniform float hoehe;     // wie hoch der Ton liegt, 0..1
+uniform float ruf;       // der Wal singt, 0..1
+uniform vec3 farbe;      // Farbe des Akkords
+uniform float hell;      // Ein- und Ausblenden
+uniform float licht;     // Blende durch Licht, 0..1
+uniform vec3 lichtFarbe;
+uniform float guete;     // 1 = volle Schrittzahl
+out vec4 finalColor;
+
+// Immer 0, nur weiss der Uebersetzer das nicht: eine Schleife ab NULL rollt er
+// nicht ab. Sonst setzt der im Browser (Direct3D) alles, was darin gerufen
+// wird, je Runde einmal ein, und der Sprung brauchte 20 Sekunden zum Laden.
+int NULL() { return min(int(time), 0); }
+float G() { return guete > 0.0 ? guete : 1.0; }
+mat2 dreh(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+// Glocke um 0. (pow mit negativer Basis ist nicht erlaubt: manche Treiber
+// machen daraus Schwarz.)
+float glocke(float x) { return exp(-x * x); }
+float hoch4(float x) { return x * x * x * x; }
+float hash1(float x) { return fract(sin(x * 91.3458) * 47453.5453); }
+float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 hash2(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+float hash3(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+float rausch(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+}
+float rausch3(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x);
+    float b = mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x);
+    float c = mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x);
+    float d = mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x);
+    return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
+}
+float fbm(vec2 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = NULL(); i < 5; i++) { s += a * rausch(p); p = mat2(1.6, 1.2, -1.2, 1.6) * p + 3.7; a *= 0.5; }
+    return s;
+}
+float fbm3(vec3 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = NULL(); i < 4; i++) { s += a * rausch3(p); p = p * 2.07 + vec3(1.7, 9.2, 3.3); a *= 0.5; }
+    return s;
+}
+float smin(float a, float b, float k) { float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0); return mix(b, a, h) - k * h * (1.0 - h); }
+
+// Lichtnetz wie am Grund eines Schwimmbeckens
+float kaustik(vec2 uv, float t) {
+    vec2 p = mod(uv * 2.0944, 6.28318) - 250.0;
+    vec2 i = p;
+    float c = 1.0;
+    for (int n = NULL(); n < 4; n++) {
+        float w = t * (1.0 - 3.5 / float(n + 1));
+        i = p + vec2(cos(w - i.x) + sin(w + i.y), sin(w - i.y) + cos(w + i.x));
+        c += 1.0 / length(vec2(p.x / (sin(i.x + w) / 0.005), p.y / (cos(i.y + w) / 0.005)));
+    }
+    c = 1.17 - pow(c / 4.0, 1.4);
+    return min(pow(abs(c), 8.0), 2.0);
+}
+
+// Lichtschaefte von oben: Streifen nach der Himmelsrichtung, die in der
+// Senkrechten zusammenlaufen. d ist der Blick in der Welt.
+float schaefte(vec3 d, float t) {
+    vec2 r = normalize(d.xz + vec2(0.13 * d.y, 1e-4));
+    float a = rausch(r * 7.0 + vec2(t * 0.10, -t * 0.07));
+    float b = rausch(r * 19.0 - vec2(t * 0.13, t * 0.09));
+    float c = rausch(r * 43.0 + vec2(-t * 0.11, t * 0.16));
+    float s = pow(a, 1.5) * (0.35 + 0.9 * b) * (0.55 + 0.7 * c);
+    return s * smoothstep(-0.65, 0.8, d.y);
+}
+
+// Schwebeteilchen: drei Ebenen kleiner Lichtpunkte, die am Blick vorbeiziehen
+float schweben(vec2 uv, vec2 zug, float dichte) {
+    float s = 0.0;
+    for (int k = NULL(); k < 3; k++) {
+        float fk = float(k);
+        vec2 p = uv * (5.0 + fk * 5.0) + zug * (2.4 - fk * 0.7) + fk * 17.3;
+        vec2 z = floor(p);
+        vec2 h = hash2(z);
+        vec2 f = fract(p) - 0.5 - (h - 0.5) * 0.75;
+        float an = step(1.0 - dichte, hash(z + 7.7));
+        float gr = 0.012 + 0.03 * h.x * h.x;
+        s += an * smoothstep(gr * 2.2, 0.0, length(f)) * (0.35 + 0.65 * sin(time * (0.6 + h.y) + h.x * 40.0) * 0.5 + 0.3) * (1.0 - fk * 0.22);
+    }
+    return s;
+}
+
+// Sterne in einer Richtung (drei Groessen), ruhig funkelnd
+vec3 sterne(vec3 d) {
+    vec3 s = vec3(0.0);
+    vec3 a = abs(d);
+    vec2 q = a.x > a.y && a.x > a.z ? d.yz / d.x : (a.y > a.z ? d.xz / d.y : d.xy / d.z);
+    float seite = a.x > a.y && a.x > a.z ? sign(d.x) : (a.y > a.z ? 2.0 * sign(d.y) : 4.0 * sign(d.z));
+    for (int k = NULL(); k < 3; k++) {
+        float fk = float(k);
+        vec2 p = q * (38.0 + 46.0 * fk) + seite * 31.7 + fk * 11.0;
+        vec2 z = floor(p);
+        vec2 h = hash2(z);
+        float an = step(0.84, hash(z + 3.1));
+        float gr = 0.035 + 0.085 * h.y * h.y * h.y * (1.0 - 0.25 * fk);
+        vec2 ze = fract(p), ra = min(ze, 1.0 - ze);
+        float l = length(ze - 0.5 - (h - 0.5) * 0.6);
+        float f = an * (smoothstep(gr, 0.0, l) + 0.16 * pow(max(1.0 - l / (gr * 4.0), 0.0), 2.0) * h.y * smoothstep(0.0, 0.16, min(ra.x, ra.y))) * (0.7 + 0.3 * sin(time * (1.0 + 2.0 * h.x) + h.y * 50.0));
+        s += f * mix(vec3(0.7, 0.82, 1.0), vec3(1.0, 0.86, 0.7), h.x * h.x) * (1.0 - 0.28 * fk);
+    }
+    return s;
+}
+
+// --- Der Wal ---------------------------------------------------------------
+// Laenge rund 12, Kopf bei z = -5.4, Fluke bei z = +6.4. Er schwimmt mit einer
+// Welle, die zum Schwanz hin groesser wird. Was er sonst tut, sagt die Szene:
+// `bogen` kruemmt den Ruecken (minus = Kopf und Schwanz nach unten), `fluegel`
+// hebt die Brustflossen.
+float bogen = 0.0;
+float fluegel = 0.0;
+float walBiegung(float z, float t) {
+    float w = smoothstep(-4.0, 7.0, z);
+    return sin(z * 0.42 - t * 1.15) * (0.10 + 0.85 * w * w) + bogen * (z + 1.0) * (z + 1.0);
+}
+float walRadius(float z) {
+    float u = clamp((z + 5.4) / 11.2, 0.0, 1.0);
+    return 3.12 * pow(u, 0.5) * pow(1.0 - u, 1.18) + 0.14 * smoothstep(0.0, 0.14, u);
+}
+float walQuadrat(float z) {
+    float u = (z + 5.4) / 11.2, r = walRadius(z);
+    return u > 0.0 ? r * r : 9.73 * u;
+}
+// liefert Abstand; `art` 0 Koerper, 1 Flosse
+vec2 wal(vec3 p, float t) {
+    float huel = length(p * vec3(0.75, 0.9, 0.72)) - 6.0;
+    if (huel > 2.0) return vec2(huel, 0.0);
+    vec3 q = p;
+    q.y -= walBiegung(q.z, t);
+    // Koerper: hinten seitlich zusammengedrueckt, vorn etwas flacher
+    float zc = clamp(q.z, -5.39, 5.8);
+    float r = walRadius(zc);
+    float flach = mix(1.06, 0.72, smoothstep(1.0, 5.0, q.z));
+    vec2 s = vec2(q.x / flach, q.y * mix(1.08, 0.82, smoothstep(0.0, 5.0, q.z)) + 0.10 * r);
+    float k = length(vec3(s, q.z - zc)) - r;
+    // an der Schnauze faellt der Radius steil ab; dort rechnet der Abstand mit
+    // den Quadraten, die laufen glatt ueber die Nasenspitze hinaus
+    if (q.z < -2.2) {
+        float g = walQuadrat(q.z + 0.03), v = walQuadrat(q.z - 0.03);
+        float ss = dot(s, s), st = (g - v) / 0.06;
+        k = mix((ss - 0.5 * (g + v)) / sqrt(4.0 * ss + st * st + 1e-4), k, smoothstep(-3.4, -2.2, q.z));
+    }
+    // der Unterkiefer woelbt sich vor
+    float kiefer = length((q - vec3(0.0, -0.42, -2.75)) * vec3(1.05, 1.25, 0.42)) - 0.86;
+    k = smin(k, kiefer, 0.6);
+    k *= 0.72;
+    // Rueckenfinne
+    vec3 f = q - vec3(0.0, 0.62, 2.35);
+    f.z -= f.y * f.y * 0.9;
+    // im Schnitt eine Linse, nach oben schmaler
+    float finne = (length(vec2(f.x * 3.0, f.z)) - 0.44 + f.y * 0.82) * 0.32;
+    finne = max(finne, -f.y - 0.5);
+    k = smin(k, finne, 0.16);
+    // Brustflossen, lang wie beim Buckelwal, schlagen langsam
+    vec3 b = q;
+    b.x = abs(b.x);
+    b -= vec3(0.95, -0.55, -2.0);
+    float schlag = 0.42 + 0.28 * sin(t * 0.62 + 0.6) - fluegel;
+    b.xy = dreh(-schlag) * b.xy;
+    b.xz = dreh(0.55) * b.xz;
+    float bx = clamp(b.x / 3.4, 0.0, 1.0);
+    b.z -= 0.35 * bx * bx;
+    float brett = length(vec3(b.x - clamp(b.x, 0.0, 3.3), b.y * 3.2, b.z)) - (0.52 * (1.0 - bx * bx * 0.82) + 0.018 * sin(b.x * 9.0) * bx);
+    brett *= 0.34;
+    // Fluke: zwei Sicheln, quer zur Schwimmrichtung
+    vec3 u = q - vec3(0.0, 0.0, 5.5);
+    u.yz = dreh(0.45 * cos(6.2 * 0.42 - t * 1.15) + bogen * 9.0) * u.yz;
+    float ux = abs(u.x);
+    float ub = clamp(ux / 2.5, 0.0, 1.0);
+    float vorn = 0.15 + 1.05 * ub * ub + 0.25 * ub;
+    float tiefe = 0.62 * sqrt(max(1.0 - ub, 0.0)) * (1.0 - 0.35 * smoothstep(0.25, 0.0, ux));
+    float fluke = length(vec3(max(ux - 2.45, 0.0), u.y * (3.0 + 2.5 * ub), max(abs(u.z - vorn - tiefe * 0.5) - tiefe * 0.5, 0.0))) - 0.11;
+    // so flach, dass der Strahl sonst durch die Spitzen hindurchspringt
+    fluke /= 3.3 + 2.5 * ub;
+    float fl = min(brett, fluke);
+    // ein krummer Ruecken steht schraeg zum Mass: kleinere Schritte
+    float d = smin(k, fl, 0.22) / (1.0 + 9.0 * abs(bogen));
+    return vec2(d, smoothstep(0.1, -0.1, fl - k));
+}
+vec3 walNormal(vec3 p, float t) {
+    vec3 n = vec3(0.0);
+    for (int i = NULL(); i < 4; i++) {
+        vec3 e = 2.0 * vec3(float(((i + 3) >> 1) & 1), float((i >> 1) & 1), float(i & 1)) - 1.0;
+        n += e * wal(p + e * 0.009, t).x;
+    }
+    return normalize(n);
+}
+// Der Strahl gegen den Wal: Entfernung oder -1; `nah` sammelt den Schimmer
+float walTreffer(vec3 ro, vec3 rd, float t, out float nah) {
+    nah = 0.0;
+    // erst die Huellkugel
+    float b = dot(ro, rd), c = dot(ro, ro) - 85.0;
+    float h = b * b - c;
+    if (h < 0.0) return -1.0;
+    h = sqrt(h);
+    float l = max(-b - h, 0.0), ende = -b + h;
+    if (ende < 0.0) return -1.0;
+    int n = int(130.0 * G());
+    for (int i = 0; i < n; i++) {
+        float d = wal(ro + rd * l, t).x;
+        nah += 0.016 / (1.0 + d * d * 26.0);
+        if (d < 0.0005 * l + 0.002) return l;
+        l += d * 0.92;
+        if (l > ende) break;
+    }
+    return -1.0;
+}
+// Die leuchtende Zeichnung: Punktreihen und Linien entlang des Koerpers, wie
+// Sternbilder auf der Haut. Eine Welle aus Licht laeuft vom Kopf zum Schwanz.
+float walZeichnung(vec3 p, float t, float flosse) {
+    vec3 q = p;
+    q.y -= walBiegung(q.z, t);
+    float w = atan(q.x, q.y + 0.1);
+    float s = 0.0;
+    // Reihen von Punkten
+    vec2 g = flosse > 0.5 ? vec2(q.z * 3.0, q.x * 3.0) : vec2(q.z * 2.3, w * 4.6);
+    vec2 z = floor(g);
+    vec2 h = hash2(z);
+    float l = length((fract(g) - 0.5 - (h - 0.5) * 0.55) * vec2(1.0, 1.0));
+    s += step(0.42, hash(z + 1.3)) * smoothstep(0.13 + 0.12 * h.x, 0.0, l);
+    g = g * 2.3 + 4.0; z = floor(g); h = hash2(z);
+    l = length(fract(g) - 0.5 - (h - 0.5) * 0.5);
+    s += 0.45 * step(0.6, hash(z + 9.3)) * smoothstep(0.2, 0.0, l);
+    if (flosse < 0.5) {
+        // zwei geschwungene Seitenlinien
+        float li = abs(abs(w) - 1.45 - 0.22 * sin(q.z * 0.75 + 0.8));
+        s += 0.9 * smoothstep(0.045, 0.0, li) * smoothstep(5.6, 3.0, q.z) * smoothstep(-5.0, -3.6, q.z);
+        li = abs(abs(w) - 0.75 - 0.15 * sin(q.z * 1.1 + 2.0));
+        s += 0.5 * smoothstep(0.035, 0.0, li) * smoothstep(4.5, 2.0, q.z) * smoothstep(-4.2, -2.0, q.z);
+    }
+    if (flosse < 0.5) s *= 1.0 - smoothstep(walRadius(q.z) + 0.02, walRadius(q.z) + 0.14, q.y);
+    return s;
+}
+
+// Haut, Licht und Zeichnung des Wals am Punkt p (q ohne Schwimmwelle). `netz`
+// ist das Lichtnetz auf dem Ruecken (ueber Wasser 0.4 einsetzen).
+vec3 walFarbe(vec3 p, vec3 q, vec3 n, vec3 rd, vec3 oben, float flosse, float t, float lichtStark, float netz) {
+    // dunkles Blau, der Bauch heller mit Laengsfurchen
+    float bauch = smoothstep(0.15, -0.75, n.y) * smoothstep(2.5, -0.5, q.z) * (1.0 - flosse);
+    float furche = 0.5 + 0.5 * cos(atan(q.x, -q.y - 0.15) * 34.0);
+    vec3 haut = mix(vec3(0.030, 0.062, 0.095), vec3(0.20, 0.27, 0.31) * (0.45 + 0.55 * furche), bauch);
+    haut *= 0.75 + 0.5 * fbm(vec2(q.z * 1.7, atan(q.x, q.y) * 3.0));
+    // Licht von oben, Streulicht, Kante
+    float o = max(dot(n, oben), 0.0);
+    vec3 l1 = vec3(0.45, 0.8, 0.95) * o * (0.8 + 1.7 * netz) * lichtStark;
+    float fr = pow(1.0 - max(dot(n, -rd), 0.0), 3.0);
+    vec3 c = haut * (l1 * 2.1 + vec3(0.05, 0.14, 0.2) * (0.7 + 0.3 * n.y) * 1.6);
+    c += (vec3(0.10, 0.32, 0.44) * (0.35 + 0.65 * (dot(n, oben) * 0.5 + 0.5)) + farbe * 0.10) * fr * 1.25;
+    // Sternbilder: leise immer, hell auf den Toenen, eine Welle laeuft durch
+    float z = walZeichnung(p, t, flosse);
+    float welle = glocke((fract(q.z / 14.0 + 0.45 - t * 0.16) - 0.5) * 6.78);
+    float pu = 0.20 + 0.85 * ton + 1.0 * welle + 0.8 * ruf;
+    vec3 gl = mix(vec3(0.25, 0.95, 1.0), farbe * 1.3 + 0.15, 0.5 + 0.4 * sin(q.z * 0.6));
+    c += gl * z * pu * 0.85;
+    // das Auge
+    vec3 au = vec3(abs(q.x) - walRadius(-3.2) * 1.02, q.y + 0.28, q.z + 3.2);
+    float ar = length(au);
+    c = mix(c, vec3(0.10, 0.20, 0.26), smoothstep(0.21, 0.17, ar) * 0.7);
+    c = mix(c, vec3(0.003), smoothstep(0.15, 0.12, ar));
+    c += vec3(0.8, 0.97, 1.0) * smoothstep(0.055, 0.02, length(vec2(q.y + 0.235, q.z + 3.235))) * step(ar, 0.2);
+    // die Maulspalte
+    float maul = abs(q.y + 0.46 - 0.22 * smoothstep(-5.2, -3.4, -q.z - 8.0) + 0.10 * sin(q.z * 1.3));
+    c *= 1.0 - 0.6 * smoothstep(0.035, 0.0, maul) * smoothstep(-3.35, -3.7, q.z) * (1.0 - flosse);
+    return c;
+}
+
+// Spritzwasser, gezeichnet auf einer Ebene quer zum Blick. g: Ort in Metern ab
+// der Stelle, an der es aufspritzt; s: Sekunden seither. `dauer` lang geht
+// Wasser hoch, mit hoechstens `v` Metern je Sekunde, aus einer Stelle von
+// `breit` Metern. Liefert, wie dicht es dort ist.
+const float FALL = 4.6;
+// Runde Tropfen in drei Groessen; je dichter das Wasser, desto mehr davon
+float tropfen(vec2 g, float s, float dichte) {
+    float r = 0.0;
+    for (int k = NULL(); k < 3; k++) {
+        float fk = float(k);
+        vec2 p = dreh(0.5 + fk * 1.1) * vec2(g.x, g.y + s * (1.5 - 0.6 * fk)) * (4.0 + 4.5 * fk) + fk * 17.3;
+        vec2 z = floor(p), h = hash2(z);
+        float gr = 0.12 + 0.24 * h.x * h.x;
+        float l = length(p - z - 0.5 - (h - 0.5) * 0.45);
+        r += step(hash(z + 3.3), dichte) * smoothstep(gr, gr * 0.3, l) * (1.0 - 0.2 * fk);
+    }
+    return r;
+}
+float gischt(vec2 g, float s, float dauer, float v, float breit) {
+    float aus = dauer + 2.0 * v / FALL;
+    float hoch = v * v / (2.0 * FALL);
+    if (s < 0.0 || s > aus || abs(g.x) > breit + hoch * 1.7 || g.y > hoch * 1.15 || g.y < -0.3) return 0.0;
+    float summe = 0.0;
+    int n = int(150.0 * G());
+    // zerrissen statt glatt: Wasser zerfaellt in der Luft
+    vec2 z = g + 0.30 * (vec2(fbm(g * 1.7 + vec2(0.0, -s)), fbm(g * 1.7 + vec2(17.0, -s))) - 0.48);
+    for (int i = 0; i < n; i++) {
+        float fi = float(i) + 0.37;
+        float h1 = hash1(fi), h2 = hash1(fi * 1.73 + 3.1), h3 = hash1(fi * 2.31 + 7.7), h4 = hash1(fi * 3.17 + 1.9);
+        float alter = s - dauer * h1 * h1;
+        if (alter < 0.0) continue;
+        // steile Strahlen gehen hoch, flache fallen bald: daraus wird die Krone
+        float w = (h2 - 0.5) * 1.9;
+        vec2 ve = v * (0.30 + 0.70 * h3) * (1.0 - 0.35 * abs(w)) * vec2(sin(w), cos(w));
+        vec2 p = vec2((h4 - 0.5) * breit + 0.4 * breit * w, 0.0) + ve * alter;
+        p.y -= 0.5 * FALL * alter * alter;
+        if (p.y < -0.2) continue;
+        ve.y -= FALL * alter;
+        vec2 r = ve / max(length(ve), 0.3);
+        vec2 q = z - p;
+        float laengs = dot(q, r), quer = dot(q, vec2(-r.y, r.x));
+        float gr = (0.035 + 0.075 * h4 * h4) * (1.0 + 0.40 * alter);
+        summe += exp(-quer * quer / (gr * gr) - laengs * laengs / (gr * gr * (1.5 + 0.9 * dot(ve, ve)))) * (0.45 + 0.55 * h1) / (1.0 + 0.45 * alter);
+    }
+    // der Schleier dazwischen: feiner Nebel, der hochsteht und verweht
+    float auf = 0.0, u = s / aus;
+    auf = hoch * 0.62 * sin(3.1416 * clamp(u * 1.05, 0.0, 1.0));
+    float br = breit * 0.6 + hoch * (0.22 + 0.55 * u);
+    vec2 k = vec2(g.x / br, g.y / max(auf, 0.05));
+    float fetzen = fbm(vec2(g.x * 1.5, g.y * 0.9 - s * 1.6) + 1.4 * fbm(g * 1.2 + s * 0.5));
+    float huelle = exp(-k.x * k.x * 2.2) * smoothstep(1.25, 0.15, k.y + 0.5 * (fetzen - 0.4)) * smoothstep(-0.2, 0.1, g.y);
+    summe += huelle * smoothstep(0.28, 0.72, fetzen) * 1.9 * (1.0 - u) * smoothstep(0.0, 0.35, s);
+    // innen weiss und dicht, aussen loest es sich in Tropfen auf
+    return summe * 0.50 + 1.6 * tropfen(g, s, summe) * smoothstep(0.03, 0.30, summe);
+}
+// Mondlicht im Spritzwasser
+vec3 gischtFarbe() { return vec3(0.62, 0.80, 0.95) + farbe * 0.12; }
+
+float glaetten = 0.0;
+// Zum Schluss jeder Szene: Vignette, Filmkorn, Tonwert, Blende, Schrift
+void ausgeben(vec3 c, vec2 uv) {
+    c *= 1.0 - 0.32 * dot(uv, uv);
+    c = max(c, 0.0);
+    c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
+    c = pow(c, vec3(1.0 / 1.35));
+    float r = length(uv);
+    // die Blende legt Licht dazu (nie Grau) und ist erst am Ende ganz Licht
+    vec3 bl = mix(lichtFarbe, vec3(1.0), exp(-r * 1.8));
+    float bk = licht * licht * (1.0 - 0.35 * (1.0 - licht) * r);
+    c = mix(1.0 - (1.0 - min(c, 1.0)) * (1.0 - bl * bk), bl, bk * bk * bk);
+    c += (hash(fragTexCoord * resolution + fract(time) * 91.0) - 0.5) * 0.016;
+    // Alle Angaben kommen in jeder Szene an, auch wenn sie eine nicht braucht --
+    // sonst streicht der Grafiktreiber sie, und main.dh muesste es wissen.
+    c += 1e-7 * (takt + fort + kick + puls + ton + hoehe + ruf + guete + farbe);
+    vec4 o = texture(texture0, fragTexCoord);
+    if (glaetten > 0.0) {
+        // 3D-Koerper haben harte Kanten: mit den Nachbarpunkten mischen
+        vec2 px = 0.75 / vec2(textureSize(texture0, 0));
+        vec4 r = texture(texture0, fragTexCoord + px) + texture(texture0, fragTexCoord - px)
+               + texture(texture0, fragTexCoord + px * vec2(1, -1)) + texture(texture0, fragTexCoord + px * vec2(-1, 1));
+        o = mix(o, r * 0.25, 0.7);
+    }
+    finalColor = vec4(c * hell + o.rgb, 1.0);
+}
+vec2 bildpunkt() { return (fragTexCoord * resolution - 0.5 * resolution) / resolution.y; }
+mat3 blick(vec3 ro, vec3 ta, float roll) {
+    vec3 v = normalize(ta - ro);
+    vec3 r = normalize(cross(vec3(sin(roll), cos(roll), 0.0), v));
+    return mat3(r, cross(v, r), v);
+}
+// Das Licht: drei Wale ziehen ueber einem Meer aus Wolken der aufgehenden
+// Sonne entgegen. Alles, was vorher blau war, wird golden und rosa.
+const vec3 SONNE = vec3(0.10, 0.075, 1.0);
+float scheibe = 1.0;     // 0 = ohne die Sonne selbst (Dunst vor den Walen)
+vec3 himmel(vec3 d) {
+    float h = d.y;
+    vec3 s = normalize(SONNE);
+    float w = max(dot(d, s), 0.0);
+    vec3 c = mix(vec3(1.0, 0.50, 0.28), vec3(0.72, 0.28, 0.46), smoothstep(-0.02, 0.16, h));
+    c = mix(c, vec3(0.20, 0.17, 0.44), smoothstep(0.08, 0.42, h));
+    c = mix(c, vec3(0.03, 0.05, 0.17), smoothstep(0.3, 0.9, h));
+    c = mix(c, c * (0.6 + farbe * 0.8), 0.35);
+    c += vec3(1.0, 0.72, 0.42) * (pow(w, 14.0) * 0.45 + pow(w, 90.0) * 0.7);
+    c += vec3(1.0, 0.93, 0.78) * smoothstep(0.99885, 0.99915, w) * 2.4 * scheibe;
+    // Schleierwolken
+    if (h > 0.02) {
+        vec2 q = d.xz / (h + 0.18);
+        float z = fbm(q * vec2(0.5, 2.2) + vec2(time * 0.01, 0.0));
+        c += vec3(1.0, 0.55, 0.45) * smoothstep(0.48, 0.9, z) * 0.35 * smoothstep(0.02, 0.2, h) * (0.4 + w);
+    }
+    c += sterne(d) * smoothstep(0.35, 0.8, h) * 0.7;
+    return c;
+}
+float wolkenH(vec2 p) {
+    float h = fbm(p * 0.085 + vec2(0.0, time * 0.012));
+    h += 0.42 * fbm(p * 0.27 + 7.0);
+    return (h - 0.72) * 5.6;
+}
+// Strahlen aus der Sonne, vom Rauschen unterbrochen
+float strahlen(vec2 uv, vec2 so) {
+    vec2 g = uv - so;
+    float w = atan(g.y, g.x);
+    float r = length(g);
+    // im Kreis gelesen, sonst klafft links von der Sonne eine Naht
+    vec2 k = vec2(cos(w), sin(w));
+    float s = rausch3(vec3(k * 4.2, time * 0.18)) * rausch3(vec3(k * 10.0 + 3.0, time * 0.13));
+    return s * exp(-r * 1.5);
+}
+void main() {
+    vec2 uv = bildpunkt() * (1.0 - 0.010 * kick);
+    float t = time * 1.05;
+    vec3 ro = vec3(0.0, 4.2 + 2.0 * fort, time * 3.0);
+    float gier = mix(-0.20, 0.14, fort);
+    vec3 ta = ro + vec3(sin(gier), -0.05 + 0.02 * sin(time * 0.2), cos(gier));
+    mat3 m = blick(ro, ta, 0.05 * sin(time * 0.17));
+    vec3 rd = m * normalize(vec3(uv, 1.15));
+    vec3 sonne = normalize(SONNE);
+    vec3 c = himmel(rd);
+    float weit = 300.0, l = -1.0;
+    bool tier = false;
+    // Wolkenmeer
+    if (rd.y < 0.06) {
+        float s = max((ro.y - 2.6) / max(-rd.y, 0.02) * step(rd.y, 0.0), 0.5);
+        float vor = s;
+        int n = int(110.0 * G());
+        for (int i = 0; i < n; i++) {
+            vec3 p = ro + rd * s;
+            float h = p.y - wolkenH(p.xz);
+            if (h < 0.0) {
+                // zwischen dem letzten und diesem Schritt eingrenzen
+                float u = vor;
+                for (int k = NULL(); k < 7; k++) {
+                    float mi = 0.5 * (u + s);
+                    vec3 q = ro + rd * mi;
+                    if (q.y < wolkenH(q.xz)) s = mi; else u = mi;
+                }
+                l = s;
+                break;
+            }
+            vor = s;
+            s += max(h * 0.45, 0.012 * s);
+            if (s > weit) break;
+        }
+    }
+    if (l > 0.0) {
+        vec3 p = ro + rd * l;
+        float e = 0.25 + l * 0.01;
+        float h0 = wolkenH(p.xz);
+        vec3 n = normalize(vec3(h0 - wolkenH(p.xz + vec2(e, 0)), e, h0 - wolkenH(p.xz + vec2(0, e))));
+        float li = max(dot(n, normalize(sonne + vec3(0.0, 0.22, 0.0))), 0.0);
+        float hd = smoothstep(-1.6, 1.7, h0);
+        vec3 w = mix(vec3(0.24, 0.16, 0.40), vec3(0.78, 0.42, 0.50), hd);
+        w += vec3(1.0, 0.62, 0.36) * li * (0.45 + 0.6 * hd);
+        // gegen das Licht leuchten die Raender durch
+        w += vec3(1.0, 0.75, 0.5) * pow(max(dot(rd, sonne), 0.0), 10.0) * hd * 0.6;
+        w *= 0.88 + 0.22 * fbm(p.xz * 0.9 + time * 0.05);
+        w = mix(w, w * (0.55 + farbe), 0.22);
+        c = mix(w, himmel(normalize(vec3(rd.x, 0.005, rd.z))), 1.0 - exp(-l * 0.011));
+    }
+    // die Familie
+    for (int i = NULL(); i < 3; i++) {
+        float fi = float(i);
+        float gr = i == 0 ? 1.0 : (i == 1 ? 0.82 : 0.42);
+        vec3 wo = i == 0 ? vec3(mix(6.5, -3.5, fort), 4.0 + 0.8 * sin(time * 0.33), mix(17.0, 13.5, fort))
+                : (i == 1 ? vec3(mix(-13.0, 8.5, fort), 9.6 + 0.8 * sin(time * 0.29 + 2.0), 29.0)
+                          : vec3(mix(10.5, 0.8, fort), 0.9 + 0.5 * sin(time * 0.47 + 1.0), mix(13.5, 10.5, fort)));
+        wo.z += ro.z; wo.y += 0.8 * fort;
+        float ni = 0.17 * cos(time * (i == 0 ? 0.33 : (i == 1 ? 0.29 : 0.47)) + (i == 0 ? 0.0 : (i == 1 ? 2.0 : 1.0)));
+        float gi = i == 1 ? -1.62 + 0.25 * fort : 1.95 - 0.30 * fort;
+        vec3 o = (ro - wo) / gr, d = rd;
+        o.xz = dreh(gi) * o.xz; d.xz = dreh(gi) * d.xz;
+        o.yz = dreh(ni) * o.yz; d.yz = dreh(ni) * d.yz;
+        float tt = t * (i == 2 ? 1.6 : 1.0) + fi * 2.3;
+        float nah;
+        float w = walTreffer(o, d, tt, nah);
+        if (w > 0.0 && (l < 0.0 || w * gr < l)) {
+            vec3 p = o + d * w, n = walNormal(p, tt), q = p; q.y -= walBiegung(q.z, tt);
+            vec3 ob = vec3(0, 1, 0); ob.yz = dreh(ni) * ob.yz;
+            vec3 k = walFarbe(p, q, n, d, ob, wal(p, tt).y, tt, 0.35, 0.3);
+            // gegen die Sonne: dunkles Blauviolett mit goldenem Rand
+            k = k * vec3(0.42, 0.42, 0.85) + vec3(0.016, 0.010, 0.050);
+            vec3 sl = sonne; sl.xz = dreh(gi) * sl.xz; sl.yz = dreh(ni) * sl.yz;
+            float fr = pow(1.0 - max(dot(n, -d), 0.0), 2.2);
+            k += vec3(1.0, 0.56, 0.28) * (pow(max(dot(n, sl), 0.0), 1.3) * 0.40 + fr * 0.30);
+            k += vec3(0.22, 0.09, 0.16) * (0.5 - 0.5 * dot(n, ob)) * 0.45;
+            scheibe = 0.0;
+            c = mix(k, himmel(rd), 1.0 - exp(-w * gr * 0.011));
+            scheibe = 1.0;
+            l = w * gr; tier = true;
+        }
+        c += vec3(1.0, 0.75, 0.5) * nah * (0.05 + 0.25 * ton);
+    }
+    // Sonnenstrahlen
+    vec3 vs = transpose(m) * sonne;
+    vec2 so = vs.xy / vs.z * 1.15;
+    c += vec3(1.0, 0.68, 0.40) * strahlen(uv, so) * (tier ? 0.22 : 0.8) * (0.85 + 0.35 * kick + 0.5 * ton);
+    c += vec3(1.0, 0.8, 0.55) * 0.10 * exp(-length(uv - so) * 3.0) * (1.0 + kick);
+    // Goldstaub
+    c += vec3(1.0, 0.85, 0.6) * schweben(uv, vec2(0.04 * time, -0.05 * time), 0.4) * (0.25 + 0.5 * ton);
+    ausgeben(c * 0.92, uv);
+}
+// Das Meer bei Mondlicht: Anfang und Ende der Reise. `ende` = 0 am Anfang
+// (die Kamera sinkt am Schluss der Szene ins Wasser), 1 im Ausklang -- dann
+// taucht am Horizont der Wal auf und zeigt die Fluke.
+uniform float ende;
+const vec3 MOND = vec3(0.10, 0.235, 0.967);
+
+float wogen(vec2 p, int n) {
+    float h = 0.0, a = 0.42, f = 0.22;
+    vec2 q = p;
+    for (int i = 0; i < n; i++) {
+        float w = float(i) * 2.4 + 0.4 + 0.9 * sin(float(i) * 1.7);
+        vec2 r = vec2(cos(w), sin(w));
+        // oben spitz, unten flach, aber nirgends geknickt: ein Knick im Kamm
+        // zoege gerade Kanten durchs Bild
+        float ph = dot(q, r) * f + time * sqrt(f) * 1.5 + 0.6 * sin(dot(q, r.yx) * f * 0.43 + w);
+        float s = exp(1.4 * (sin(ph) - 1.0));
+        h += a * (s * 1.15 - 0.45);
+        q += r * a * 0.55 * s * cos(ph) / f * 0.4;
+        a *= 0.58; f *= 1.68;
+    }
+    return h;
+}
+// Weit draussen liegt das Wasser flach: Kaemme, die der Strahl nur streift,
+// zerfielen dort in Punktreihen. Ihr Glitzern kommt aus der Neigung allein.
+float flut(vec2 p, vec2 auge, int n) {
+    return wogen(p, n) * (1.0 - 0.9 * smoothstep(8.0, 34.0, length(p - auge)));
+}
+// `matt` > 0 ist das Spiegelbild: der Mond mit weichem Rand (je weiter, desto
+// weicher, sonst flimmert die Mondbahn) und ohne einzelne Sterne
+vec3 himmel(vec3 d, float matt) {
+    float h = max(d.y, 0.0);
+    vec3 c = mix(vec3(0.035, 0.085, 0.16), vec3(0.004, 0.010, 0.032), pow(h, 0.45));
+    c += farbe * 0.035 * exp(-h * 7.0);
+    // die Milchstrasse als blasser Bogen
+    float band = dot(d, normalize(vec3(-0.75, 0.5, 0.25)));
+    float m = exp(-band * band * 16.0) * smoothstep(0.02, 0.35, h);
+    c += m * (0.35 + 0.9 * fbm(d.xy * 5.0 + d.z * 3.0)) * vec3(0.05, 0.065, 0.11);
+    c += sterne(d) * smoothstep(0.015, 0.2, h) * (0.65 + 0.9 * m + 0.35 * ton) * step(matt, 0.0);
+    // Mond mit Meeren und Hof
+    vec3 mo = normalize(MOND);
+    float w = acos(clamp(dot(d, mo), -1.0, 1.0));
+    vec2 mp = vec2(dot(d, normalize(cross(vec3(0, 1, 0), mo))), d.y - mo.y) / 0.085;
+    float sch = smoothstep(0.088 + matt, 0.085 - matt, w);
+    float fl = 0.72 + 0.5 * fbm(mp * 1.9 + 4.0) - 0.46 * smoothstep(0.44, 0.62, fbm(mp * 1.1 + 9.0));
+    c = mix(c, vec3(1.0, 0.96, 0.87) * fl * 1.15 * (0.75 + 0.25 * sqrt(max(1.0 - dot(mp, mp), 0.0))), sch);
+    c += vec3(0.45, 0.6, 0.85) * (0.28 * exp(-w * 9.0) + 0.10 * exp(-w * 2.6)) * (1.0 - sch);
+    // duenne Wolken, vom Mond angeleuchtet
+    if (d.y > 0.0) {
+        vec2 q = d.xz / (d.y + 0.12);
+        float wo = smoothstep(0.48, 0.95, fbm(q * vec2(0.55, 1.6) + vec2(time * 0.012, 0.0)));
+        c = mix(c, vec3(0.05, 0.075, 0.12) + vec3(0.55, 0.62, 0.75) * exp(-w * 3.5) * 0.75, wo * 0.62 * smoothstep(0.02, matt > 0.0 ? 0.7 : 0.16, d.y) * (1.0 - sch * 0.55));
+    }
+    return c;
+}
+
+void main() {
+    vec2 uv = bildpunkt();
+    float sink = ende > 0.5 ? 0.0 : smoothstep(0.80, 1.0, fort);
+    float hoch = mix(mix(2.6, 1.7, smoothstep(0.0, 0.8, fort)), 0.15, sink);
+    if (ende > 0.5) hoch = mix(1.6, 3.4, smoothstep(0.3, 1.0, fort));
+    vec3 ro = vec3(0.0, hoch + wogen(vec2(0.0, time * 1.2), 3) * 0.7, time * 1.2);
+    float roll = 0.018 * sin(time * 0.55) + 0.012 * sin(time * 0.9);
+    vec3 ta = ro + vec3(0.05 * sin(time * 0.11), 0.055 + 0.012 * sin(time * 0.6) - 0.15 * sink + (ende > 0.5 ? 0.10 * smoothstep(0.55, 1.0, fort) : 0.0), 1.0);
+    mat3 m = blick(ro, ta, roll);
+    vec3 rd = m * normalize(vec3(uv, 1.35));
+    vec3 c = himmel(rd, 0.0);
+    float weit = 400.0;
+    // Wellen
+    float l = -1.0;
+    if (rd.y < 0.02) {
+        float s = max((ro.y - 1.1) / max(-rd.y, 1e-3) * step(rd.y, -1e-3), 0.0);
+        float v = s;
+        int n = int(170.0 * G());
+        for (int i = 0; i < n; i++) {
+            vec3 p = ro + rd * s;
+            float h = p.y - flut(p.xz, ro.xz, 4);
+            if (h < 0.0) {
+                // genau eingrenzen, sonst zeichnen die Schritte Hoehenlinien
+                float u = v;
+                for (int k = NULL(); k < 8; k++) {
+                    float mi = 0.5 * (u + s);
+                    vec3 q = ro + rd * mi;
+                    if (q.y < flut(q.xz, ro.xz, 4)) s = mi; else u = mi;
+                }
+                l = s;
+                break;
+            }
+            v = s;
+            s += max(h * 0.50, 0.012 + 0.005 * s);
+            if (s > weit) break;
+        }
+        if (l < 0.0 && rd.y < -0.004) l = min(s, weit);
+    }
+    float dunst = 1.0;
+    if (l > 0.0) {
+        vec3 p = ro + rd * l;
+        // so weit auseinander gemessen, wie ein Bildpunkt dort Wasser deckt
+        float e = 0.012 + l * 0.0035 + min(l * l * 0.00022, 1.2);
+        int no = l < 60.0 ? 8 : 5;
+        float h0 = wogen(p.xz, no);
+        vec3 n = normalize(vec3(h0 - wogen(p.xz + vec2(e, 0), no), e, h0 - wogen(p.xz + vec2(0, e), no)));
+        n = normalize(mix(n, vec3(0, 1, 0), smoothstep(20.0, 260.0, l) * 0.78));
+        // feine Kraeusel
+        vec2 k = vec2(fbm(p.xz * 2.6 + time * 0.7), fbm(p.xz * 2.6 - time * 0.8 + 40.0)) - 0.48;
+        n = normalize(n + vec3(k.x, 0.0, k.y) * 0.34 * exp(-l * 0.012));
+        // die feinen Kraeusel duerfen sich nicht vom Auge wegdrehen
+        n = normalize(n - rd * max(dot(n, rd) + 0.08, 0.0));
+        float fr = 0.02 + 0.98 * pow(1.0 - max(dot(n, -rd), 0.0), 5.0);
+        vec3 r = reflect(rd, n); // nach unten Gespiegeltes bleibt beim Licht des Horizonts
+        r.y = 0.5 * (r.y + sqrt(r.y * r.y + 0.010));
+        vec3 hr = himmel(normalize(r), min(0.010 + l * 0.0016, 0.055));
+        vec3 tief = vec3(0.003, 0.022, 0.042) + vec3(0.01, 0.09, 0.11) * max(h0 + 0.25, 0.0) * 0.7;
+        c = mix(tief, min(hr, vec3(0.9)), fr);
+        // die Mondbahn: Funken, die mit der Melodie aufblitzen
+        float g = max(dot(normalize(r), normalize(MOND)), 0.0);
+        c += vec3(0.9, 0.93, 1.0) * (pow(g, 260.0) * 2.4 + pow(g, 30.0) * 0.10) * (0.8 + 0.8 * ton);
+        // Meeresleuchten in den Kaemmen, tuerkis, mit dem Bass
+        float kamm = smoothstep(0.22, 0.75, h0) * smoothstep(0.35, 0.8, fbm(p.xz * 0.7 + time * 0.1));
+        c += (vec3(0.05, 0.75, 0.8) + farbe * 0.25) * kamm * exp(-l * 0.035) * (0.10 + 0.22 * ton + 0.55 * sink);
+        dunst = exp(-l * 0.0065);
+        vec3 fern = himmel(normalize(vec3(rd.x, 0.012, rd.z)), 0.0);
+        c = mix(fern * 0.85, c, dunst);
+    }
+    // Ausklang: weit draussen hebt der Wal den Ruecken und blaest, dann kommt
+    // die Fluke hoch, tropft ab und schlaegt aufs Wasser
+    if (ende > 0.5) {
+        float s = (takt - 136.0) * 1.846;
+        const float BLAS = 7.4, SCHLAG = 15.0;
+        float f = clamp((s - 2.6) / 16.0, 0.0, 1.0);
+        float hau = smoothstep(SCHLAG - 0.9, SCHLAG + 0.15, s);
+        vec3 wo = vec3(11.6 - 9.0 * f, mix(-3.4, 0.2, smoothstep(0.0, 0.42, f)) - 2.0 * hau - 6.5 * smoothstep(SCHLAG, SCHLAG + 3.4, s), ro.z + 33.0);
+        float ni = mix(-0.30, 1.12, smoothstep(0.30, 0.66, f)) - 0.62 * hau;
+        // beim Abtauchen macht er den Ruecken rund, zum Schlag holt er aus
+        bogen = -0.018 * smoothstep(0.28, 0.45, f) * (1.0 - smoothstep(0.52, 0.68, f)) + 0.014 * smoothstep(SCHLAG - 2.6, SCHLAG - 0.9, s) - 0.030 * hau;
+        float gier = mix(1.25, 0.42, smoothstep(0.35, 0.70, f));
+        vec3 o = ro - wo, d = rd;
+        o.xz = dreh(gier) * o.xz; d.xz = dreh(gier) * d.xz;
+        o.yz = dreh(-ni) * o.yz; d.yz = dreh(-ni) * d.yz;
+        float nah;
+        float w = walTreffer(o, d, time * 0.9, nah);
+        // wo er aus dem Wasser ragt, sagt die Hoehe der Wellen an seiner Haut --
+        // nicht die Wasserstelle des Strahls: die ist so flach ueber dem Meer
+        // auf Meter ungenau und riss die Fluke in Stuecke
+        vec3 pw = ro + rd * w;
+        if (w > 0.0 && pw.y > flut(pw.xz, ro.xz, 3) && (l < 0.0 || w < l + 12.0)) {
+            vec3 p = o + d * w;
+            vec3 n = walNormal(p, time * 0.9);
+            vec3 q = p; q.y -= walBiegung(q.z, time * 0.9);
+            vec3 ob = vec3(0, 1, 0); ob.yz = dreh(-ni) * ob.yz;
+            vec3 k = walFarbe(p, q, n, d, ob, wal(p, time * 0.9).y, time * 0.9, 0.9, 0.3);
+            c = mix(c, k * 0.9, 0.93);
+        }
+        // Alles Wasser auf einer Ebene durch den Wal, quer zum Blick
+        if (rd.z > 0.05) {
+            float te = 33.0 / rd.z;
+            vec2 g = (ro + rd * te).xy;
+            // wo der Koerper und wo die Fluke im Wasser steht
+            vec2 hin = vec2(sin(gier) * cos(ni), sin(ni));
+            float flx = wo.x - hin.x * 5.6;
+            float dicht = 0.0;
+            // der Blas: ein Atemstoss, der verweht
+            float b = s - BLAS;
+            if (b > 0.0 && b < 4.5) {
+                vec2 q = g - vec2(11.6 - 9.0 * (BLAS - 2.6) / 16.0 + 3.0, 0.9);
+                q.x += 0.25 * b * max(q.y, 0.0) * 0.6;
+                float ho = 4.2 * (1.0 - exp(-b * 2.2));
+                float breit = 0.16 + 0.26 * max(q.y, 0.0) * (0.5 + 0.35 * b);
+                float fetzen = fbm(vec2(q.x * 2.2, q.y * 1.4 - b * 2.0) + 3.0);
+                dicht += 1.5 * exp(-q.x * q.x / (breit * breit)) * smoothstep(ho, ho * 0.45, q.y) * smoothstep(-0.3, 0.2, q.y) * (0.35 + 1.1 * fetzen) * exp(-b * 0.75);
+            }
+            // es stroemt von der gehobenen Fluke
+            float tr = smoothstep(9.6, 11.0, s) * (1.0 - smoothstep(SCHLAG - 1.0, SCHLAG, s));
+            if (tr > 0.0) {
+                float flh = max(wo.y + sin(ni) * 6.0, 0.0);
+                float x = (g.x - flx) / 2.3;
+                float vor = smoothstep(0.52, 0.82, rausch(vec2(g.x * 6.5, g.y * 0.9 + s * 3.4)));
+                dicht += tr * vor * exp(-hoch4(x)) * smoothstep(flh, flh * 0.55, g.y) * smoothstep(-0.2, 0.2, g.y) * 0.55 * exp(-max(s - 11.0, 0.0) * 0.28);
+            }
+            // der Schlag
+            float hieb = 1.5 * gischt(g - vec2(3.7, 0.0), s - SCHLAG + 0.10, 0.9, 7.8, 3.2)
+                       + 1.3 * gischt(vec2(3.4 - g.x, g.y), s - SCHLAG - 0.10, 1.3, 5.6, 4.2);
+            // Schaum bleibt auf dem Wasser zurueck
+            c = mix(c, gischtFarbe() * 0.92, 1.0 - exp(-dicht));
+            // vor der Mondbahn steht es im Gegenlicht: unten im Schatten, der
+            // Kamm hell, sonst ginge es im Glanz unter
+            vec3 gf = mix(vec3(0.16, 0.27, 0.40), vec3(0.95, 1.0, 1.05), clamp(0.18 + 0.11 * g.y + 0.38 * hieb, 0.0, 1.0));
+            c = mix(c, gf, 1.0 - exp(-1.5 * hieb));
+            if (l > 0.0) {
+                vec3 p = ro + rd * l;
+                vec2 zs = (p.xz - vec2(3.6, ro.z + 32.0)) * vec2(1.0, 0.30);
+                float gross = 2.4 + 0.9 * max(s - SCHLAG, 0.0);
+                float netz = smoothstep(0.40, 0.68, fbm(p.xz * vec2(1.3, 0.8) + time * 0.1));
+                c += gischtFarbe() * netz * exp(-hoch4(length(zs) / gross)) * 0.5 * smoothstep(0.0, 0.5, s - SCHLAG) * exp(-max(s - SCHLAG - 1.0, 0.0) * 0.35);
+            }
+        }
+    }
+    // ins Wasser: alles wird tuerkis
+    c = mix(c, vec3(0.02, 0.16, 0.2), sink * sink * smoothstep(0.15, -0.5, uv.y) * 0.8);
+    ausgeben(c * 1.25, uv);
+}
+// Die Quallen: leuchtende Schirme steigen aus dem Dunkel. Jeder zweite
+// Schlag zieht sie zusammen, der Bass laeuft als Licht die Faeden hinab.
+// Jede Qualle ist durchsichtig -- ihr Licht wird entlang des Strahls
+// aufsummiert, die Raender leuchten darum von selbst heller.
+
+// Dichte am Punkt p; Schirm mit Radius 1, Scheitel oben. Rueckgabe: xyz
+// Anteile Schirm / Faeden / Kern, w ungefaehrer Abstand
+vec4 qualle(vec3 p, float ph, float keim) {
+    float zus = exp(-fract(ph) * 3.2) * smoothstep(0.0, 0.07, fract(ph));
+    float weit = 1.0 - 0.24 * zus, hoch = 0.86 + 0.20 * zus;
+    float w = atan(p.z, p.x);
+    float r = length(p.xz);
+    // Schirm: Halbellipsoid, unten nach innen gezogen
+    vec3 q = vec3(p.x / weit, (p.y + 0.12) / hoch, p.z / weit);
+    float rand = 0.035 * sin(w * 16.0) * smoothstep(0.35, -0.15, p.y);
+    float huelle = abs(length(q) - 1.0 - rand) * 0.8;
+    float unten = smoothstep(-0.34, -0.14, p.y);
+    float schirm = exp(-huelle * 34.0) * unten * (0.50 + 0.5 * pow(0.5 + 0.5 * cos(w * 16.0), 2.0) * smoothstep(0.1, 0.8, r));
+    // innere Glocke
+    float innen = abs(length(q * vec3(1.35, 1.5, 1.35) - vec3(0.0, 0.1, 0.0)) - 1.0) * 0.6;
+    schirm += 0.35 * exp(-innen * 22.0) * unten;
+    // vier Ringe im Kern
+    float w4 = mod(w + 0.785, 1.5708) - 0.785;
+    // (sie folgen der Woelbung des Schirms, sonst steht ein Balken darin)
+    vec3 k = vec3(r * cos(w4) - 0.36, p.y - 0.46 + 0.75 * r * r, r * sin(w4));
+    float kr = length(k.xz) - 0.17;
+    float kern = exp(-kr * kr * 150.0 - k.y * k.y * 130.0) * 1.1;
+    // Faeden am Rand
+    float faeden = 0.0, df = 9.0;
+    if (p.y < 0.0) {
+        float tie = -p.y;
+        float seg = 6.28318 / 14.0;
+        float id = floor(w / seg);
+        float laenge = 2.6 + 1.6 * hash1(id + keim);
+        float welle = 0.16 * sin(tie * 2.3 - time * 1.7 + id * 1.3 + keim) * min(tie, 1.6);
+        float wf = (fract(w / seg) - 0.5) * seg * r;
+        float rz = (0.92 * weit) * exp(-tie * 0.16) + welle;
+        df = length(vec2(r - rz, wf + 0.10 * sin(tie * 3.1 + time * 1.2 + id * 2.1) * min(tie, 1.0)));
+        float lauf = glocke((fract(tie * 0.42 - takt * 2.0 + hash1(id + 3.0) * 0.4) - 0.5) * 6.325);
+        faeden = exp(-df * 46.0) * smoothstep(laenge, laenge * 0.45, tie) * smoothstep(0.0, 0.35, tie) * (0.5 + 1.6 * lauf);
+        // nicht ueber die Grenze zum Nachbarfaden hinwegspringen
+        df = min(df, (0.5 - abs(fract(w / seg) - 0.5)) * seg * r + 0.13);
+        // vier krause Arme in der Mitte
+        float a4 = mod(w + tie * 0.8 + 0.785, 1.5708) - 0.785;
+        float arm = length(vec2(r - 0.17 - 0.07 * sin(tie * 4.0 - time * 2.0), a4 * r)) - 0.05 - 0.035 * sin(tie * 17.0 + w * 7.0);
+        arm = max(arm, 0.0);
+        // und ein Schein in ihrer Mitte: dort klafft sonst ein dunkler Spalt
+        faeden += (0.50 * exp(-arm * 21.0) + 0.42 * exp(-r * r * 55.0)) * smoothstep(2.4, 0.4, tie) * smoothstep(0.0, 0.40, tie);
+        df = min(df, min(arm, max(r - 0.1, 0.0) + 0.03));
+    }
+    float d = min(p.y > -0.4 ? huelle : 9.0, df);
+    d = min(d, max(innen, 0.02));
+    return vec4(schirm, faeden, kern, d);
+}
+
+vec3 farbeVon(float k) {
+    vec3 a = mix(vec3(0.15, 0.75, 1.0), vec3(1.0, 0.30, 0.75), smoothstep(0.2, 0.55, k));
+    a = mix(a, vec3(0.55, 0.35, 1.0), smoothstep(0.55, 0.9, k));
+    return mix(a, farbe, 0.25);
+}
+
+void main() {
+    vec2 uv = bildpunkt();
+    float t = time;
+    vec3 ro = vec3(0.6 * sin(t * 0.10), 0.0, -6.0);
+    vec3 rd = normalize(vec3(uv, 1.25));
+    rd.yz = dreh(-0.10 - 0.06 * sin(t * 0.13)) * rd.yz;
+    rd.xz = dreh(0.10 * sin(t * 0.09)) * rd.xz;
+    rd.xy = dreh(0.05 * sin(t * 0.11)) * rd.xy;
+    // Tiefsee mit letztem Licht von oben
+    float h = rd.y * 0.5 + 0.5;
+    vec3 c = mix(vec3(0.002, 0.005, 0.020), vec3(0.010, 0.040, 0.095) + farbe * 0.03, smoothstep(0.15, 0.85, h));
+    c += vec3(0.10, 0.30, 0.45) * schaefte(rd, t) * 0.28;
+    c += vec3(0.45, 0.85, 1.0) * schweben(uv * 1.1, vec2(t * 0.02, -t * 0.13), 0.5) * 0.42;
+
+    // fuenfzehn Quallen, von hinten nach vorn unwichtig: ihr Licht addiert sich
+    for (int i = NULL(); i < 15; i++) {
+        float fi = float(i);
+        float h1 = hash1(fi + 1.7), h2 = hash1(fi * 3.1 + 0.4), h3 = hash1(fi * 5.7 + 2.0);
+        float gr = i == 0 ? 1.5 : 0.65 + 0.75 * h3;
+        float z = i == 0 ? mix(7.0, 0.2, smoothstep(0.0, 0.95, fort)) : 2.0 + 20.0 * h2;
+        float spann = 7.0 + z * 0.85;
+        float ph = takt * 2.0 + h1 * (i == 0 ? 0.0 : 0.35);
+        // sie steigen, nach jedem Zug ein kleiner Satz
+        float steig = t * (0.16 + 0.14 * h3) + 0.30 * gr * (floor(ph) + smoothstep(0.0, 0.8, fract(ph))) * 0.35;
+        float y = i == 0 ? mix(-1.5, 0.75, smoothstep(0.0, 0.5, fort)) + 0.25 * smoothstep(0.0, 0.8, fract(ph)) * (1.0 - fract(ph)) : mod(h1 * spann * 2.0 + steig, spann * 2.0) - spann;
+        float x = i == 0 ? -0.2 + 0.7 * sin(t * 0.12) : (h3 - 0.5) * (6.0 + z * 1.5) + 0.8 * sin(t * 0.13 + fi * 2.0);
+        vec3 mi = vec3(x, y, z);
+        // Huellkugel: Schirm und Faeden
+        vec3 o = (ro - mi) / gr;
+        vec3 zent = vec3(0.0, -1.5, 0.0);
+        float b = dot(o - zent, rd), cc = dot(o - zent, o - zent) - 8.4;
+        float dis = b * b - cc;
+        if (dis < 0.0) continue;
+        dis = sqrt(dis);
+        float s = max(-b - dis, 0.0), ende = -b + dis;
+        if (ende < 0.0) continue;
+        // jede neigt sich etwas
+        mat2 ne = dreh(0.28 * sin(t * 0.23 + fi * 1.9));
+        vec3 sum = vec3(0.0);
+        // (zu wenige Schritte, und der Strahl bleibt in den Armen stecken: ein
+        // schwarzer Schlitz mitten durch den Schirm)
+        int n = int((i == 0 ? 130.0 : 90.0) * G());
+        s += 0.05 * hash(uv * 731.0 + fi);
+        for (int k = 0; k < n; k++) {
+            vec3 p = o + rd * s;
+            p.xy = ne * p.xy;
+            vec4 q = qualle(p, ph, fi * 7.0);
+            float dt = clamp(q.w * 0.55, 0.028, 0.24);
+            sum += q.xyz * dt;
+            s += dt;
+            if (s > ende) break;
+        }
+        vec3 f = farbeVon(fract(h1 + 0.17 * fi));
+        vec3 li = f * sum.x * 2.3 + mix(f, vec3(1.0), 0.25) * sum.y * (2.6 + 2.0 * puls) + mix(f.brg, vec3(1.0, 0.75, 0.6), 0.4) * sum.z * (3.0 + 5.0 * kick + 3.0 * ton);
+        li *= 1.0 + 0.5 * kick;
+        if (i == 0) li *= 0.62;
+        // satt statt weiss: wo es hell wird, bleibt die Farbe stehen
+        li = li / (1.0 + 0.35 * dot(li, vec3(0.333))) * mix(vec3(1.0), f * 1.5, 0.45);
+        c += li * exp(-max(z + 3.0, 0.0) * 0.085);
+    }
+    ausgeben(c * 1.12, uv);
+}
+// Der Schwarm: fuenftausend Lichter, jedes ein kleiner Fisch. Sie selbst
+// zeichnet main.dh in 3D (texture0); dieser Shader legt das Wasser dahinter,
+// laesst sie gluehen und schickt auf jeden Schlag einen Lichtring hindurch.
+uniform vec3 kamera;
+
+vec3 wasser(vec3 d) {
+    float h = d.y * 0.5 + 0.5;
+    vec3 c = mix(vec3(0.001, 0.006, 0.022), farbe * 0.07 + vec3(0.003, 0.045, 0.10), smoothstep(0.1, 0.65, h));
+    c = mix(c, vec3(0.04, 0.30, 0.42), smoothstep(0.55, 1.0, h) * 0.75);
+    c += vec3(0.4, 0.8, 1.0) * pow(max(d.y, 0.0), 14.0) * 0.55;
+    return c;
+}
+void main() {
+    vec2 uv = bildpunkt();
+    // dieselbe Kamera wie CAMERA3D in main.dh (Oeffnung 50 Grad); dort
+    // zeigt rechts in die andere Richtung, darum die gespiegelte Waagerechte
+    mat3 m = blick(kamera, vec3(0.0), 0.0);
+    vec3 rd = m * normalize(vec3(-uv.x, uv.y, 1.0723));
+    vec3 c = wasser(rd);
+    c += vec3(0.20, 0.55, 0.80) * schaefte(rd, time) * 0.62;
+    // ein weiches Licht in der Mitte des Schwarms
+    float r = length(uv);
+    c += (farbe * 0.7 + vec3(0.0, 0.15, 0.2)) * exp(-r * r * 5.0) * (0.07 + 0.10 * kick + 0.08 * ton);
+    // der Ring auf jeden Schlag
+    float rp = fract(takt * 4.0);
+    c += (farbe * 0.6 + 0.15) * glocke((r - 0.06 - rp * 1.15) * 11.0) * (1.0 - rp) * (1.0 - rp) * 0.22 * step(0.001, kick);
+    // Gluehen: Abtastungen auf einer Spirale um den Bildpunkt
+    vec3 g = vec3(0.0);
+    float su = 0.0;
+    int n = int(56.0 * G());
+    for (int i = 0; i < n; i++) {
+        float fi = float(i) + 0.5;
+        float ra = sqrt(fi / float(n));
+        float w = fi * 2.39996 + hash(fragTexCoord * 911.0) * 0.5;
+        float ge = exp(-ra * ra * 2.4);
+        vec3 s = texture(texture0, fragTexCoord + vec2(cos(w), sin(w) * resolution.x / resolution.y) * ra * 0.030).rgb;
+        g += s * s * ge; su += ge;
+    }
+    c += g / su * (1.0 + 0.9 * kick + 0.5 * ton);
+    c += mix(farbe, vec3(0.6, 1.0, 1.0), 0.6) * schweben(uv, vec2(0.06 * time, -0.03 * time), 0.45) * 0.4;
+    glaetten = 1.0;
+    ausgeben(c, uv);
+}
+// Schwerelos: ein Feld aus leuchtenden Halmen bis zum Horizont. Wellen aus
+// Licht laufen hindurch, mit dem Bass, auf jeden Schlag eine; darueber ein
+// Himmel voller Nebel, und weit hinten zieht der Wal.
+vec3 himmel(vec3 d) {
+    float h = max(d.y, 0.0);
+    vec3 c = mix(farbe * 0.16 + vec3(0.02, 0.03, 0.10), vec3(0.004, 0.006, 0.024), pow(h, 0.4));
+    c += vec3(0.9, 0.35, 0.65) * 0.12 * exp(-h * 13.0);
+    vec3 q = d * 2.4 + vec3(time * 0.008, 0.0, 0.0);
+    float n = fbm3(q + fbm3(q * 1.6 + 3.0));
+    c += mix(vec3(0.15, 0.25, 0.8), farbe, 0.5) * pow(smoothstep(0.38, 0.9, n), 1.5) * 0.85 * smoothstep(0.0, 0.3, h);
+    c += sterne(d) * smoothstep(0.02, 0.3, h) * 0.9;
+    return c;
+}
+float huegel(vec2 p) { return 0.95 * sin(p.x * 0.085 + 0.7) * cos(p.y * 0.07) + 0.30 * sin(p.x * 0.19 + p.y * 0.15); }
+
+void main() {
+    vec2 uv = bildpunkt();
+    float zug = time * 2.6;
+    vec3 ro = vec3(2.2 * sin(time * 0.08), 0.0, zug);
+    ro.y = huegel(ro.xz) + 2.5 + 1.2 * fort + 0.25 * sin(time * 0.3);
+    vec3 ta = ro + vec3(0.35 * sin(time * 0.09), -0.22 + 0.14 * fort, 1.0);
+    mat3 m = blick(ro, ta, 0.10 * sin(time * 0.15));
+    vec3 rd = m * normalize(vec3(uv, 1.05));
+    vec3 c = himmel(rd);
+    // der Wal, klein, ueber dem Horizont
+    {
+        float f = fort;
+        vec3 wo = ro + vec3(mix(17.0, -15.0, f), 6.5 + 2.5 * f + 0.5 * sin(time * 0.4), 34.0 - 8.0 * f);
+        vec3 o = ro - wo, d = rd;
+        o.xz = dreh(-1.35) * o.xz; d.xz = dreh(-1.35) * d.xz;
+        float nah;
+        float l = walTreffer(o, d, time, nah);
+        if (l > 0.0) {
+            vec3 p = o + d * l, n = walNormal(p, time), q = p; q.y -= walBiegung(q.z, time);
+            c = mix(walFarbe(p, q, n, d, vec3(0, 1, 0), wal(p, time).y, time, 0.8, 0.35), c, 0.22);
+        }
+        c += (farbe * 0.7 + 0.2) * nah * (0.08 + 0.4 * ruf + 0.15 * ton);
+    }
+    // Boden unter den Halmen
+    float lb = -1.0, s = 0.5;
+    if (rd.y < 0.12) {
+        for (int i = NULL(); i < 130; i++) {
+            vec3 p = ro + rd * s;
+            float h = p.y - huegel(p.xz);
+            if (h < 0.01) { lb = s; break; }
+            s += max(h * 0.8, 0.03 + 0.012 * s);
+            if (s > 260.0) break;
+        }
+        // flach ueber den Kuppen findet der Strahl nichts: dort ist Boden im Dunst
+        if (lb < 0.0 && rd.y < 0.0) lb = s;
+    }
+    if (lb > 0.0) {
+        vec3 p = ro + rd * lb;
+        float r = length(p.xz - vec2(0.0, zug + 16.0));
+        float w = glocke((fract(r * 0.045 - takt * 2.0) - 0.5) * 5.477);
+        vec3 g = mix(vec3(0.0, 0.10, 0.16), farbe * 0.22, 0.5) * (0.35 + 1.3 * w * (0.4 + puls));
+        g *= 0.5 + 0.8 * fbm(p.xz * 1.4);
+        c = mix(g, c * mix(0.85, 1.0, smoothstep(12.0, 70.0, lb)), 1.0 - exp(-max(lb - 6.0, 0.0) * 0.022));
+    }
+    // Halme: der Strahl laeuft Zelle um Zelle durchs Feld, in jeder steht
+    // einer; der Abstand des Strahls zum (gebogenen) Halm gibt das Leuchten
+    vec2 zelle = vec2(0.9);
+    vec2 rp = ro.xz / zelle, rr = rd.xz / zelle;
+    vec2 id = floor(rp);
+    vec2 sg = sign(rr);
+    vec2 dl = abs(1.0 / (rr + 1e-5 * step(abs(rr), vec2(1e-5))));
+    vec2 sd = (sg * (id + 0.5 - rp) + 0.5) * dl;
+    vec3 summe = vec3(0.0);
+    float ende = lb > 0.0 ? lb + 0.6 : 60.0;
+    int nz = int(110.0 * G());
+    for (int i = 0; i < nz; i++) {
+        vec2 ha = hash2(id);
+        // Halm, Wind und Schein bleiben in der Zelle: was hinausragt, waere an
+        // ihrem Rand abgeschnitten
+        vec2 fu = (id + 0.36 + 0.28 * ha) * zelle;
+        float bo = huegel(fu);
+        float r = length(fu - vec2(0.0, zug + 16.0));
+        float we = glocke((fract(r * 0.045 - takt * 2.0) - 0.5) * 5.477);
+        float ho = (0.75 + 1.15 * ha.x) * (1.0 + 0.35 * we);
+        vec2 wind = vec2(sin(time * 0.9 + fu.x * 0.35 + fu.y * 0.2), cos(time * 0.7 + fu.y * 0.3)) * 0.11 + normalize(fu - vec2(0.0, zug + 16.0)) * we * 0.12;
+        // naechste Stelle auf dem Strahl, dann Hoehe am Halm
+        float tl = dot(fu + wind * 0.4 - ro.xz, rd.xz) / dot(rd.xz, rd.xz);
+        if (tl > 0.2 && tl < ende) {
+            vec3 p = ro + rd * tl;
+            float y = clamp((p.y - bo) / ho, 0.0, 1.0);
+            vec3 hp = vec3(fu.x + wind.x * y * y, bo + ho * y, fu.y + wind.y * y * y);
+            float ab = length(p - hp);
+            float br = 0.010 + 0.0016 * tl;
+            vec3 f = mix(vec3(0.05, 0.65, 0.85), farbe * 1.2, ha.y);
+            f = mix(f, vec3(1.0, 0.45, 0.75), smoothstep(0.75, 1.0, ha.y) * 0.8);
+            float nebel = exp(-tl * 0.075) * 1.25 * smoothstep(1.6, 5.0, tl);
+            summe += f * max(br * br / (ab * ab + br * br) - br * br / (0.05 + br * br), 0.0) * (0.12 + 0.5 * y * y + 1.1 * we * (0.35 + 0.9 * puls)) * nebel * 0.55;
+            // die Knospe an der Spitze, sie blitzt mit der Saeure
+            vec3 sp = vec3(fu.x + wind.x, bo + ho, fu.y + wind.y);
+            float ts = max(dot(sp - ro, rd), 0.0);
+            float as = length(ro + rd * ts - sp);
+            float an = step(0.62, hash(id + floor(takt * 16.0) * 0.37));
+            float kr = 0.035 + 0.0022 * ts;
+            summe += mix(f, vec3(1.0), 0.45) * max(kr * kr / (as * as * 1.5 + kr * kr * 0.35) - kr * kr / (0.06 + kr * kr * 0.35), 0.0) * (0.16 + 0.55 * an * puls + 1.0 * we) * exp(-ts * 0.065) * 1.2 * smoothstep(1.6, 5.0, ts) * 0.36;
+        }
+        if (min(sd.x, sd.y) > ende) break;
+        if (sd.x < sd.y) { sd.x += dl.x; id.x += sg.x; } else { sd.y += dl.y; id.y += sg.y; }
+    }
+    c += summe;
+    // Sporen steigen auf
+    c += mix(farbe, vec3(0.6, 1.0, 1.0), 0.5) * schweben(uv, vec2(-0.02 * time, -0.10 * time), 0.5) * (0.35 + 0.5 * puls);
+    ausgeben(c * 1.1, uv);
+}
+// Durch die Oberflaeche: der Wal springt aus dem Meer und faellt nicht
+// zurueck -- er schwimmt weiter, hinauf in den Himmel. Erst ein weiter Bogen
+// ueber dem spiegelnden Wasser, dann (ab der Haelfte) neben ihm durch den
+// Sternennebel.
+const vec3 MOND = vec3(-0.34, 0.26, 0.90);
+
+// Nebel aus Gas: Wolken in zwei Farben, dunkle Staubbahnen
+vec3 nebel(vec3 d, float stark) {
+    vec3 q = d * 2.1 + vec3(0.0, 0.0, time * 0.010);
+    float w = fbm3(q + 1.5 * vec3(fbm3(q * 1.3 + 5.0), fbm3(q * 1.2 + 11.0), 0.0));
+    float a = smoothstep(0.42, 0.86, w);
+    float b = smoothstep(0.46, 0.80, fbm3(q * 1.7 + 20.0));
+    float staub = smoothstep(0.46, 0.70, fbm3(q * 2.9 + 40.0));
+    vec3 c = mix(vec3(0.10, 0.16, 0.52), farbe, 0.45) * a * 1.0;
+    c += mix(vec3(0.85, 0.20, 0.55), farbe.brg, 0.25) * b * a * 1.15;
+    c += vec3(1.0, 0.75, 0.6) * pow(a * b, 3.0) * 1.8;
+    c *= 1.0 - 0.62 * staub;
+    return c * stark;
+}
+vec3 polarlicht(vec3 d) {
+    if (d.y < 0.03) return vec3(0.0);
+    vec3 s = vec3(0.0);
+    for (int i = NULL(); i < 12; i++) {
+        float fi = float(i);
+        vec2 p = d.xz / (d.y + 0.06) * (1.0 + fi * 0.055);
+        float x = p.x * 0.8 + 0.9 * sin(p.y * 0.55 + time * 0.07) + 0.4 * sin(p.y * 1.7 - time * 0.11);
+        float v = exp(-abs(x - 0.6) * 5.0) + exp(-abs(x + 1.5) * 7.0) * 0.7;
+        v *= 0.4 + 0.9 * rausch(vec2(p.y * 4.0 + time * 0.3, x * 2.0));
+        s += v * mix(vec3(0.1, 1.0, 0.65), vec3(0.65, 0.25, 1.0), fi / 12.0) * exp(-fi * 0.16);
+    }
+    return s * 0.085 * smoothstep(0.03, 0.25, d.y) * exp(-d.y * 1.2);
+}
+// im Spiegelbild zoegen sich Sterne am Horizont zu Strichen
+float sternStark = 1.0;
+vec3 himmel(vec3 d, float oben) {
+    vec3 c = vec3(0.004, 0.008, 0.028) + vec3(0.02, 0.05, 0.12) * exp(-abs(d.y) * 5.0) * (1.0 - oben);
+    c += nebel(d, 0.42 + 0.85 * oben + 0.15 * ton);
+    c += sterne(d) * (0.75 + 0.5 * ton) * sternStark * mix(smoothstep(0.0, 0.10, d.y), 1.0, oben);
+    c += polarlicht(d) * (1.0 - oben) * (1.0 + 0.7 * kick);
+    vec3 mo = normalize(MOND);
+    float w = acos(clamp(dot(d, mo), -1.0, 1.0));
+    float gr = mix(0.155, 0.19, oben);
+    float sch = smoothstep(gr + 0.003, gr, w);
+    vec2 mp = vec2(dot(d, normalize(cross(vec3(0, 1, 0), mo))), dot(d, cross(mo, normalize(cross(vec3(0, 1, 0), mo))))) / gr;
+    float fl = 0.70 + 0.5 * fbm(mp * 2.3 + 4.0) - 0.42 * smoothstep(0.45, 0.62, fbm(mp * 1.3 + 9.0));
+    c = mix(c, vec3(1.0, 0.95, 0.86) * fl * 1.35 * (0.40 + 0.60 * sqrt(max(1.0 - dot(mp, mp), 0.0))), sch);
+    c += vec3(0.4, 0.55, 0.9) * (0.30 * exp(-(w - gr) * 8.0) + 0.10 * exp(-(w - gr) * 2.4)) * (1.0 - sch);
+    return c;
+}
+
+// Der Sprung, in Sekunden ab dem Schnitt. Er schiesst heraus, wird oben
+// langsam, sackt ein wenig -- und statt zu fallen, schwimmt er weiter.
+vec3 bahn(float s) {
+    float raus = 1.0 - exp(-max(s, 0.0) / 2.6);
+    float y = -9.5 + 18.2 * raus - 1.5 * glocke((s - 9.5) / 2.6) + 1.6 * smoothstep(10.0, 26.0, s);
+    return vec3(8.5 - 5.5 * raus - 12.0 * s / 29.5, y, 20.0 + 0.22 * s);
+}
+// Ort, Neigung (plus = Nase hoch), Richtung und Drehung um die eigene Achse;
+// dazu Ruecken und Flossen (`bogen`, `fluegel`)
+void lage(float s, out vec3 wo, out float ni, out float gier, out float rolle) {
+    wo = bahn(s);
+    // die Nase zeigt dorthin, wohin er fliegt
+    vec3 v = (bahn(s + 0.25) - bahn(s - 0.25)) * 2.0;
+    ni = atan(v.y, length(v.xz) + 0.9) + 0.05 * sin(time * 0.5) * smoothstep(8.0, 14.0, s);
+    gier = mix(0.92, 1.42, smoothstep(0.5, 10.0, s));
+    // eine halbe Schraube, wie Buckelwale sie springen, dann wieder gerade
+    rolle = 0.80 * smoothstep(0.6, 3.6, s) * (1.0 - smoothstep(5.0, 11.0, s));
+}
+void haltung(float s) {
+    // erst den Kopf in den Nacken, dann ueber den Scheitel gebogen
+    bogen = 0.020 * glocke((s - 1.7) / 1.2) - 0.040 * glocke((s - 5.6) / 2.4) + 0.010 * glocke((s - 11.5) / 2.0);
+    fluegel = 1.05 * smoothstep(1.0, 3.2, s) * (1.0 - smoothstep(5.0, 9.5, s));
+}
+// vom Blick in der Welt zum Wal
+vec3 zumWal(vec3 d, float ni, float gier, float rolle) {
+    d.xz = dreh(-gier) * d.xz;
+    d.yz = dreh(ni) * d.yz;
+    d.xy = dreh(rolle) * d.xy;
+    return d;
+}
+// Wie dicht Spritzwasser auf dem Strahl liegt: der Durchbruch und die Fluke,
+// die das Wasser zuletzt verlaesst. Zwei Ebenen, quer zum Blick.
+float spritzer(vec3 ro, vec3 rd, float s) {
+    if (s > 12.0 || rd.z < 0.05) return 0.0;
+    float t1 = (18.6 - ro.z) / rd.z, t2 = (20.6 - ro.z) / rd.z;
+    float summe = 0.0;
+    for (int i = NULL(); i < 2; i++) {
+        bool erste = i == 0;
+        vec3 a = ro + rd * (erste ? t1 : t2);
+        vec2 g = erste ? a.xy - vec2(4.9, 0.0) : vec2(3.6 - a.x, a.y);
+        summe += (erste ? 1.0 : 0.8) * gischt(g, s - (erste ? 0.75 : 1.15), erste ? 2.6 : 3.0, erste ? 7.4 : 6.0, erste ? 3.6 : 4.6);
+    }
+    return summe;
+}
+
+void main() {
+    vec2 uv = bildpunkt();
+    float t = time * 1.15;
+    // erst der Sprung ueber dem Meer, dann neben ihm durch den Nebel
+    bool flug = fort >= 0.5;
+    float f = (fort - 0.5) * 2.0;
+    float sek = (takt - 72.0) * 1.846;
+    vec3 wo; float ni, gier, rolle;
+    lage(sek, wo, ni, gier, rolle);
+    // im Sprung schlaegt der Schwanz schneller
+    if (!flug) { t += 4.2 * (1.0 - exp(-max(sek, 0.0) / 2.4)); haltung(sek); }
+    // das Bild bebt ganz leicht mit der Bassdrum
+    uv *= 1.0 - 0.012 * kick;
+    vec3 ro, ta;
+    float roll, brenn;
+    if (flug) {
+        // (nie auf die Spitze der Brustflosse geschaut: die waere nur eine Scheibe)
+        float w = mix(-1.55, -0.72, smoothstep(0.0, 1.0, f)) + 0.06 * sin(time * 0.2);
+        float ho = mix(0.12, 0.36, smoothstep(0.0, 0.9, f));
+        ro = vec3(sin(w) * cos(ho), sin(ho), -cos(w) * cos(ho)) * (mix(10.0, 12.5, f) + 0.8 * sin(time * 0.17));
+        ta = vec3(0.0, 0.2, -0.3);
+        roll = 0.16 * sin(time * 0.21);
+        brenn = 1.1;
+    } else {
+        ro = vec3(0.0, 1.5 + 1.0 * fort, 0.0);
+        ta = vec3(wo.x * 0.28 - 2.2, mix(2.6, 6.2, smoothstep(0.8, 9.0, sek)), 20.0);
+        roll = 0.03 * sin(time * 0.3);
+        brenn = 1.5;
+    }
+    vec3 rd = blick(ro, ta, roll) * normalize(vec3(uv, brenn));
+    bool wasser = !flug && rd.y < 0.0;
+    // Der Wal, und auf dem Wasser sein Spiegelbild. Alles, was den Wal ruft,
+    // steht nur einmal da: jede weitere Stelle kostet im Browser Sekunden beim
+    // Laden.
+    vec3 ro2 = ro, rd2 = rd, o, d;
+    float lw = 0.0, fr = 1.0, nah = 0.0, l = -1.0;
+    for (int r = NULL(); r < 2; r++) {
+        o = ro2; d = rd2;
+        if (!flug) { o = zumWal(ro2 - wo, ni, gier, rolle); d = zumWal(rd2, ni, gier, rolle); }
+        l = walTreffer(o, d, t, nah);
+        if (r == 1 || !wasser) break;
+        // steht er selbst vor dem Wasser? (sonst endete er am Horizont)
+        vec3 pw = ro + rd * l;
+        if (l > 0.0 && pw.y > 0.03 * sin(pw.x * 1.3 + time * 2.0) - 0.03) { wasser = false; break; }
+        lw = -ro.y / rd.y;
+        vec3 p = ro + rd * lw;
+        // ruhiges Wasser; vom Absprung und von der Bassdrum laufen Ringe
+        float e = exp(-lw * 0.016);
+        vec2 g = vec2(fbm(p.xz * vec2(0.9, 1.6) + time * 0.35), fbm(p.xz * vec2(0.9, 1.6) - time * 0.3 + 9.0)) - 0.47;
+        vec2 zu = p.xz - vec2(4.6, 19.4);
+        float rr = length(zu);
+        float ring = sin(rr * 1.5 - time * 5.0) * exp(-rr * 0.07) * (0.10 + 0.12 * kick);
+        // die Wellen des Durchbruchs laufen erst jetzt hinaus
+        ring *= smoothstep(0.7, 1.4, sek) * smoothstep(0.0, 3.0, (sek - 0.7) * 4.5 - rr) * (1.0 + 3.2 * exp(-max(sek - 1.0, 0.0) * 0.22));
+        vec3 n = normalize(vec3(g.x * 0.16 * e + zu.x / rr * ring * 0.55, 1.0, g.y * 0.16 * e + zu.y / rr * ring * 0.55));
+        fr = 0.10 + 0.90 * pow(1.0 - max(dot(n, -rd), 0.0), 4.0);
+        rd2 = reflect(rd, n); rd2.y = abs(rd2.y);
+        ro2 = p;
+        sternStark = 0.12;
+    }
+    bool da = l > 0.0 && (flug || (ro2 + rd2 * l).y > -0.02);
+    vec3 wd = rd2;
+    if (flug) wd.xz = dreh(0.9 + f * 0.5) * wd.xz;
+    vec3 c = himmel(wd, flug ? 1.0 : 0.0);
+    if (flug) {
+        // Sternenstaub zieht vorbei, der Bewegung entgegen
+        for (int k = NULL(); k < 3; k++) {
+            float fk = float(k);
+            vec3 d = rd / max(length(rd.xy), 0.12);
+            float wi = atan(rd.x, rd.y) * (9.0 + 5.0 * fk);
+            float zz = rd.z / max(length(rd.xy), 0.12) * 1.1 - time * (0.45 + 0.25 * fk) - fk * 7.0;
+            vec2 z = floor(vec2(wi, zz));
+            vec2 h = hash2(z + fk * 13.0);
+            vec2 q = fract(vec2(wi, zz)) - 0.5 - (h - 0.5) * 0.6;
+            float an = step(0.74, hash(z + 2.0 + fk));
+            c += mix(vec3(0.7, 0.9, 1.0), farbe * 1.3, h.x) * an * exp(-q.x * q.x * 420.0 - q.y * q.y * 60.0) * 0.50 * smoothstep(0.1, 0.5, length(rd.xy)) * (0.5 + 0.8 * puls);
+        }
+    }
+    if (da) {
+        vec3 p = o + d * l, n = walNormal(p, t), q = p; q.y -= walBiegung(q.z, t);
+        vec3 ob = vec3(0, 1, 0), ml = normalize(MOND);
+        if (flug) ml.xz = dreh(-0.9 - f * 0.5) * ml.xz;
+        else { ob = zumWal(ob, ni, gier, rolle); ml = zumWal(ml, ni, gier, rolle); }
+        c = walFarbe(p, q, n, d, ob, wal(p, t).y, t, flug ? 0.9 : 1.0, 0.35);
+        float rand = 1.0 - max(dot(n, -d), 0.0);
+        if (flug) {
+            // im All ist er dunkler: die Zeichnung traegt, nicht die Haut
+            c *= vec3(0.50, 0.58, 0.85);
+            c += vec3(0.55, 0.65, 1.0) * max(dot(n, ml), 0.0) * 0.10;
+            // der Nebel spiegelt sich auf der nassen Haut
+            c += nebel(normalize(reflect(d, n)), 0.5) * (0.06 + 0.5 * rand * rand * rand);
+        } else {
+            // Mondlicht als Kante
+            c += vec3(0.8, 0.88, 1.0) * max(dot(n, ml), 0.0) * pow(rand, 1.5) * 0.9;
+        }
+    }
+    if (flug) {
+        c += (farbe * 0.8 + vec3(0.1, 0.35, 0.5)) * nah * (0.12 + 0.28 * ton + 0.16 * kick);
+        // auf jeden Schlag laeuft ein Ring von ihm weg
+        float rr = length(uv);
+        float rp = fract(takt * 4.0);
+        c += (farbe * 0.6 + 0.2) * glocke((rr - 0.15 - rp * 1.1) * 14.0) * (1.0 - rp) * 0.14 * (da ? 0.0 : 1.0);
+    } else {
+        c += (farbe * 0.7 + vec3(0.1, 0.4, 0.5)) * nah * (0.10 + 0.22 * ton + 0.12 * kick);
+        // Wasser, das von ihm ablaeuft: erst in Stroemen, spaeter einzelne
+        // Tropfen wie Sterne, die er hinter sich herzieht
+        float nass = exp(-max(sek - 3.0, 0.0) * 0.20) * smoothstep(1.0, 2.0, sek);
+        for (int i = NULL(); i < 90; i++) {
+            float fi = float(i);
+            float h1 = hash1(fi + 0.3), h2 = hash1(fi * 1.7 + 4.0), h3 = hash1(fi * 2.9 + 8.0);
+            float zyk = fract(h1 + time * 0.42);
+            float alt = zyk * 2.4;
+            vec3 o0; float n0, g0, r0;
+            lage(max(sek - alt, 0.0), o0, n0, g0, r0);
+            // irgendwo am Koerper losgelassen, meist hinten; dann faellt er
+            float ort = mix(-3.5, 6.0, sqrt(h2));
+            vec3 los = vec3(sin(g0) * cos(n0), -sin(n0), cos(g0) * cos(n0)) * ort;
+            vec3 pp = o0 + los + vec3(0.0, -0.5 - 0.5 * FALL * 0.55 * alt * alt, 1.6 * (h3 - 0.5));
+            if (pp.y < 0.0) continue;
+            vec3 v = pp - ro;
+            float tl = max(dot(v, rd), 0.0);
+            vec3 q = v - rd * tl;
+            q.y /= 1.0 + 2.2 * alt * nass;
+            float ab = length(q);
+            if (da && !wasser && tl > l) continue;
+            float hl = (1.0 - zyk) * smoothstep(0.0, 0.05, zyk) * mix(0.5 + 0.5 * sin(time * 9.0 * h2 + fi), 1.0, nass);
+            c += mix(mix(vec3(0.6, 0.95, 1.0), farbe * 1.4, h3), gischtFarbe(), nass) * (0.0022 / (ab * ab + 0.0016)) * hl * (0.40 + 0.55 * nass);
+        }
+        if (wasser) {
+            // im Spiegelbild steht das Spritzwasser auf dem Kopf
+            c = mix(c, gischtFarbe(), 1.0 - exp(-1.1 * spritzer(ro2, rd2, sek)));
+            vec3 tf = vec3(0.004, 0.02, 0.04) + farbe * 0.012;
+            c = mix(tf, c, fr);
+            // Schaum, wo er durchgebrochen ist; er treibt auseinander
+            vec3 ps = ro + rd * lw;
+            vec2 zs = (ps.xz - vec2(4.6, 19.4)) * vec2(1.0, 0.75);
+            float gross = 1.5 + 1.3 * sqrt(max(sek - 0.7, 0.0));
+            float netz = smoothstep(0.42, 0.66, fbm(ps.xz * 1.6 + 1.2 * fbm(ps.xz * 0.9 + time * 0.12)));
+            c += gischtFarbe() * netz * exp(-hoch4(length(zs) / gross)) * 0.55 * smoothstep(0.7, 1.5, sek) * exp(-max(sek - 3.0, 0.0) * 0.20);
+            sternStark = 0.0;
+            c = mix(c, himmel(normalize(vec3(rd.x, 0.01, rd.z)), 0.0) * 0.8, 1.0 - exp(-lw * 0.008));
+        }
+        // davor steht das Spritzwasser selbst
+        float dicht = spritzer(ro, rd, sek);
+        c = mix(c, gischtFarbe() * (0.85 + 0.3 * ton), 1.0 - exp(-dicht * (da && !wasser ? 0.75 : 1.1)));
+    }
+    ausgeben(c * 1.15, uv);
+}
+// Hinab: der Blick geht erst hinauf zur Unterseite des Meeres, wo der Mond in
+// den Wellen zerfliesst, dann langsam nach vorn ins Dunkel. Weit oben zieht
+// ein Schatten vorueber.
+float wellen(vec2 p) {
+    float h = 0.0, a = 0.5;
+    for (int i = NULL(); i < 4; i++) {
+        h += a * sin(p.x * 1.1 + sin(p.y * 0.9 + time * 0.8 + float(i)) * 1.1 + time * (0.6 + 0.2 * float(i)));
+        p = mat2(1.5, 1.1, -1.1, 1.5) * p; a *= 0.5;
+    }
+    return h;
+}
+void main() {
+    vec2 uv = bildpunkt();
+    float f = fort;
+    float tief = 3.0 + 24.0 * smoothstep(0.0, 1.0, f);
+    float neig = mix(1.15, 0.18, smoothstep(0.10, 0.92, f));
+    vec3 rd = normalize(vec3(uv, 1.1));
+    rd.xy = dreh(0.06 * sin(time * 0.3)) * rd.xy;
+    rd.yz = dreh(neig) * rd.yz;
+    float dunkel = exp(-tief * 0.055);
+    // Wasserfarbe nach Blickrichtung
+    float h = rd.y * 0.5 + 0.5;
+    vec3 c = mix(vec3(0.001, 0.008, 0.022), vec3(0.008, 0.075, 0.13) + farbe * 0.035, smoothstep(0.1, 0.7, h));
+    c = mix(c, vec3(0.05, 0.30, 0.42), smoothstep(0.55, 1.0, h) * dunkel);
+    if (rd.y > 0.03) {
+        float l = tief / rd.y;
+        vec2 p = rd.xz * l;
+        float e = 0.08;
+        float w0 = wellen(p * 0.55);
+        vec2 gr = vec2(wellen((p + vec2(e, 0)) * 0.55) - w0, wellen((p + vec2(0, e)) * 0.55) - w0) / e;
+        // das Fenster: nur steil hinauf sieht man hinaus, der Rand spiegelt
+        vec3 n = normalize(vec3(-gr.x * 0.30, -1.0, -gr.y * 0.30));
+        float cw = max(dot(-rd, n), 0.0);
+        float fen = smoothstep(0.62, 0.76, cw);
+        vec3 a = refract(rd, n, 1.33);
+        float mo = length(a) > 0.1 ? max(dot(normalize(a), normalize(vec3(0.10, 0.94, 0.30))), 0.0) : 0.0;
+        vec3 ob = mix(vec3(0.015, 0.11, 0.17), vec3(0.10, 0.34, 0.46), fen);
+        ob += vec3(0.8, 0.95, 1.0) * (pow(mo, 60.0) * 2.8 + pow(mo, 9.0) * 0.55) * fen;
+        ob += vec3(0.3, 0.7, 0.8) * kaustik(p * 0.22, time * 0.8) * 0.22;
+        c = mix(c, ob, exp(-l * 0.042) * smoothstep(0.03, 0.25, rd.y));
+    }
+    // Lichtschaefte
+    c += vec3(0.22, 0.62, 0.8) * schaefte(rd, time) * (0.25 + 0.65 * dunkel);
+    // der Schatten: ein Wal zieht oben vorbei
+    float zug = (takt - 11.0) / 4.5;
+    if (zug > -0.3 && zug < 1.4) {
+        vec3 wo = vec3(mix(-26.0, 22.0, zug), 10.0 - 2.0 * zug, 17.0 + 4.0 * zug);
+        vec3 o = -wo, d = rd;
+        o.xz = dreh(-1.45) * o.xz; d.xz = dreh(-1.45) * d.xz;
+        float nah;
+        float w = walTreffer(o, d, time, nah);
+        if (w > 0.0) {
+            vec3 p = o + d * w;
+            vec3 n = walNormal(p, time);
+            vec3 k = vec3(0.004, 0.03, 0.05) + vec3(0.1, 0.45, 0.55) * pow(1.0 - max(dot(n, -d), 0.0), 3.0) * 0.5;
+            k += vec3(0.2, 0.9, 1.0) * walZeichnung(p, time, 0.0) * (0.12 + 0.6 * ruf);
+            c = mix(k, c, 1.0 - exp(-w * 0.018));
+        }
+    }
+    // Blasen vom Eintauchen: steigen an uns vorbei
+    float bl = exp(-f * 7.0);
+    for (int k = NULL(); k < 3; k++) {
+        float fk = float(k);
+        vec2 p = uv * (4.0 + 3.0 * fk) + vec2(sin(time * 2.0 + uv.y * 6.0 + fk) * 0.12, -time * (2.6 + fk));
+        vec2 z = floor(p); vec2 hh = hash2(z + fk * 9.0);
+        float r = 0.07 + 0.22 * hh.x * hh.x;
+        float q = length(fract(p) - 0.5 - (hh - 0.5) * 0.4);
+        float an = step(0.45, hash(z + 5.0 + fk));
+        c += vec3(0.45, 0.8, 0.9) * an * bl * (smoothstep(0.03, 0.0, abs(q - r)) * 0.8 + 0.12 * smoothstep(r, 0.0, q) + smoothstep(0.05, 0.0, length(fract(p) - 0.5 - (hh - 0.5) * 0.4 - vec2(-r, r) * 0.45)));
+    }
+    c += vec3(0.4, 0.9, 1.0) * schweben(uv, vec2(0.02 * time, -time * 0.32), 0.45) * (0.25 + 0.5 * ton + 0.6 * smoothstep(0.5, 1.0, f));
+    // der dumpfe Herzschlag der Bassdrum
+    c *= 1.0 + 0.18 * kick;
+    ausgeben(c * 1.15, uv);
+}
+// Die grosse Ruhe: ein Wal kommt aus dem Dunkel, zieht an uns vorbei und
+// singt; auf seiner Haut leuchten Sternbilder im Takt des Klaviers. Am Ende
+// steigt er der Oberflaeche entgegen, es wird heller und heller.
+
+// Wasser in Blickrichtung d: oben das Licht des Mondes, unten Schwarz
+vec3 wasser(vec3 d, float auf) {
+    float h = d.y * 0.5 + 0.5;
+    vec3 tief = vec3(0.002, 0.010, 0.030);
+    vec3 mitte = mix(vec3(0.006, 0.055, 0.115), farbe * 0.12 + vec3(0.0, 0.04, 0.08), 0.45);
+    vec3 oben = mix(vec3(0.03, 0.22, 0.34), vec3(0.25, 0.7, 0.85), auf);
+    vec3 c = mix(tief, mitte, smoothstep(0.1, 0.62, h));
+    c = mix(c, oben, smoothstep(0.55, 1.0, h) * (0.55 + 0.6 * auf));
+    // der Mond durch die Wellen: ein zittriger Fleck genau oben
+    float m = max(d.y, 0.0);
+    c += vec3(0.5, 0.85, 1.0) * (pow(m, 26.0) * (0.5 + 1.8 * auf) + pow(m, 7.0) * 0.12 * (1.0 + 2.0 * auf));
+    return c;
+}
+
+void main() {
+    vec2 uv = bildpunkt();
+    float t = time;
+    // Drei Einstellungen, weich ineinander (24 Takte)
+    float a = smoothstep(0.0, 0.42, fort);
+    float b = smoothstep(0.36, 0.68, fort);
+    float c3 = smoothstep(0.64, 0.86, fort);
+    float auf = smoothstep(0.70, 1.0, fort);
+    // Kamera um den Wal: Winkel, Hoehe, Abstand
+    float w = mix(mix(-2.75, -1.75, a), -1.15, b);
+    w = mix(w, -0.35, c3);
+    float ho = mix(mix(-0.05, 0.02, a), 0.16, b);
+    ho = mix(ho, -0.62, c3);
+    float ab = mix(mix(34.0, 12.5, sqrt(a)), 8.6, b);
+    ab = mix(ab, 13.5, c3);
+    vec3 ro = vec3(sin(w) * cos(ho), sin(ho), -cos(w) * cos(ho)) * ab;
+    vec3 ta = vec3(0.0, 0.1, mix(mix(0.0, -0.6, a), -1.6, b) * (1.0 - c3));
+    ro.y += 0.25 * sin(t * 0.21); ro.x += 0.3 * sin(t * 0.17);
+    mat3 m = blick(ro, ta, 0.05 * sin(t * 0.13) + 0.12 * c3);
+    vec3 rd = m * normalize(vec3(uv, 1.25));
+    // die Welt steht schraeg zum Wal, wenn er steigt
+    float neig = -0.75 * c3;
+    vec3 wd = rd; wd.yz = dreh(-neig) * wd.yz;
+    vec3 oben = vec3(0.0, 1.0, 0.0); oben.yz = dreh(neig) * oben.yz;
+
+    vec3 hg = wasser(wd, auf);
+    // Lichtschaefte: sie wandern langsam
+    float sch = schaefte(wd, t);
+    hg += vec3(0.25, 0.65, 0.85) * sch * (0.75 + 1.1 * auf);
+
+    float nah;
+    float l = walTreffer(ro, rd, t, nah);
+    vec3 c = hg;
+    if (l > 0.0) {
+        vec3 p = ro + rd * l;
+        vec2 wa = wal(p, t);
+        vec3 n = walNormal(p, t);
+        vec3 q = p; q.y -= walBiegung(q.z, t);
+        c = walFarbe(p, q, n, rd, oben, wa.y, t, 0.9 + 1.2 * auf, kaustik(p.xz * 0.9 + vec2(0.0, t * 0.35), t * 0.9));
+        // Wasser zwischen uns
+        float ne = 1.0 - exp(-max(l - 4.0, 0.0) * mix(0.062, 0.026, c3));
+        c = mix(c, hg, ne);
+    }
+    // Schimmer um den Koerper, wenn er singt
+    c += (farbe * 0.6 + vec3(0.1, 0.35, 0.45)) * nah * (0.05 + 0.10 * ton + 0.35 * ruf);
+    // Schallwellen: Ringe, die der Gesang durchs Wasser schickt
+    vec2 kopf = (transpose(m) * (vec3(0.0, 0.0, -5.0) - ro)).xy / max((transpose(m) * (vec3(0.0, 0.0, -5.0) - ro)).z, 0.5) * 1.25;
+    float rr = length(uv - kopf);
+    c += (farbe * 0.5 + vec3(0.1, 0.3, 0.4)) * pow(0.5 + 0.5 * cos(rr * 34.0 - t * 7.0), 10.0) * exp(-rr * 2.2) * ruf * 0.22;
+    // Plankton
+    c += vec3(0.5, 0.9, 1.0) * schweben(uv * mat2(1, 0.1, -0.1, 1), vec2(sin(w) * t * 0.16 + w * 1.5, t * 0.02 - 0.10 * t * c3), 0.42) * (0.35 + 0.35 * ton);
+    // zum Schluss durchs helle Wasser nach oben
+    c += vec3(0.5, 0.85, 1.0) * pow(auf, 4.0) * 0.5 * (0.6 + 0.4 * wd.y);
+    ausgeben(c, uv);
+}
+' Browser-Fassung von examples/tiefenlicht aus dem Drachenhauch-Repo, alle
+' Dateien hintereinander. Anders ist: die Musik kommt fertig
+' gerechnet mit (tiefenlicht.mp3, geschrieben mit --wav), Vollbild und
+' Bildtakt macht der Browser, die Argumente fehlen, und der Schwarm rechnet
+' weniger Fische reihum (hier gibt es keinen Maschinencode).
+IMPORT "g3d"
+IMPORT "m3d"
+IMPORT "audio"
+' Tiefenlicht -- eine Demo in Drachenhauch: Trance zum Traeumen.
+'
+' Viereinhalb Minuten in fis-Moll, 130 Schlaege je Minute. Jeder Ton ist
+' gerechnet (klang.dh: Saegen, Filter, Chor, Klavier, Echo, Hall, Kompressor
+' -- ein ganzes Studio in Drachenhauch; stueck.dh: die Noten und wer sie
+' spielt), jedes Bild auch: eine Reise vom Mondmeer hinab zu den Quallen,
+' durch einen Schwarm aus fuenftausend Lichtern zu einem singenden Wal, mit
+' ihm durch die Oberflaeche in den Sternenhimmel und ueber eine leuchtende
+' Wiese bis ins Morgenlicht.
+'
+'     dhrt run main.dh                    ' im Vollbild, von vorn
+'     dhrt run main.dh -- --fenster       ' im Fenster
+'     dhrt run main.dh -- --ab 72         ' ab Takt 72 (der Sprung)
+'     dhrt run main.dh -- --leicht        ' fuer schwaechere Grafikkarten (feste Stufe 3)
+'     dhrt run main.dh -- --stufe 0       ' feste Guete 0 (voll) .. 4; ohne Angabe
+'                                         ' waehlt die Demo sie selbst je Szene
+'     dhrt run main.dh -- --wav datei.wav ' nur die Musik als WAV schreiben
+'     dhrt run main.dh -- --stumm         ' nur die Bilder, ohne die Musik zu rechnen
+'     dhrt run main.dh -- --messen        ' am Ende Bildrate und Spitze im Mischer
+'
+' ESC beendet, F11 schaltet das Vollbild.
+' === IMPORT MODULE g3d ===
+' === IMPORT MODULE m3d ===
+' === IMPORT MODULE audio ===
+' === IMPORT stueck.dh ===
+' stueck.dh -- "Tiefenlicht", Trance in fis-Moll, 130 Schlaege je Minute,
+' 148 Takte (4:33). Keine Klangdatei, keine Samples: jede Note entsteht aus
+' den Bausteinen in klang.dh.
+'
+' Anders als bei einer Audio-Uhr, die fertige Klaenge startet, wird hier das
+' ganze Stueck gerechnet -- darum kann sich jede Note von der vorigen
+' unterscheiden (das Filter des Arpeggios oeffnet sich ueber sechzehn Takte),
+' die Bassdrum drueckt Flaechen, Hall und Echo weg, und unter Wasser liegt
+' ueber allem ein grosses Filter. Gespielt wird am Ende eine Musikspur; die
+' Bilder fragen ihre Position und lesen dieselben Noten.
+' === IMPORT klang.dh ===
+' klang.dh -- ein Studio in Drachenhauch: Oszillatoren, Filter, Huellkurven,
+' Echo, Hall, Seitenkette und Begrenzer, alles Rechnung auf Feldern.
+'
+' Das Stueck (stueck.dh) schreibt Noten in ein Fenster aus acht Takten plus
+' Ausklang. Ist ein Fenster voll, laeuft es durch die Effekte (blockFertig),
+' die ersten acht Takte landen als 16-Bit-Stereo im Ausgabepuffer, der
+' Ausklang rutscht nach vorn. So braucht ein Stueck von viereinhalb Minuten
+' nur rund 120 MB statt einem halben Gigabyte.
+'
+' Alle Schleifen rechnen je Abtastwert und laufen als Maschinencode: zwanzig
+' Sekunden eines siebenstimmigen Supersaw kosten etwa 20 ms.
+
+CONST RATE = 44100
+CONST SCHRITT = 5088               ' Abtastwerte je Sechzehntel: 130,01 BPM
+CONST SCHLAG_N = 20352             ' je Viertel
+CONST TAKT_N = 81408               ' je Takt
+CONST BLOCK_TAKTE = 8
+CONST FENSTER_TAKTE = 14
+CONST BLOCK_N = 651264             ' 8 Takte
+CONST FENSTER_N = 1139712          ' 14 Takte
+CONST STIMME_N = 814080            ' laengste Einzelstimme: 10 Takte
+
+FUNCTION tonHz(midi AS FLOAT) AS FLOAT
+    RETURN 440.0 * 2.0 ^ ((midi - 69.0) / 12.0)
+END FUNCTION
+
+' Eine Zufallszahl 0..1, die nur von n abhaengt -- das Stueck klingt bei
+' jedem Lauf gleich
+FUNCTION streu(n AS INTEGER) AS FLOAT
+    DIM x AS INTEGER : x = (n * 1103515245 + 12345) BAND 2147483647
+    x = (x * 1103515245 + 12345) BAND 2147483647
+    x = (x BXOR (x SHR 11)) BAND 2147483647
+    x = (x * 1103515245 + 12345) BAND 2147483647
+    RETURN ((x SHR 8) BAND 1048575) / 1048576.0
+END FUNCTION
+
+FUNCTION feld(n AS INTEGER) AS ARRAY OF FLOAT
+    DIM f[n] AS FLOAT
+    RETURN f
+END FUNCTION
+
+SUB leeren(l AS ARRAY OF FLOAT, r AS ARRAY OF FLOAT, n AS INTEGER)
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 1
+        l[i] = 0.0 : r[i] = 0.0
+    NEXT
+END SUB
+
+' --- Oszillatoren ------------------------------------------------------------
+
+' `stimmen` verstimmte Saegen, ueber das Panorama verteilt. Die Kanten sind
+' entschaerft (PolyBLEP) -- eine nackte Saege spiegelt ihre Obertoene oberhalb
+' der halben Abtastrate zurueck, das klingt nach Blech.
+'   gleit:  Halbtoene, von denen aus der Ton in seine Hoehe gleitet
+'   vib:    Vibrato in Halbtoenen, setzt nach einer Drittelsekunde ein
+SUB saegen(l AS ARRAY OF FLOAT, r AS ARRAY OF FLOAT, n AS INTEGER, f AS FLOAT, stimmen AS INTEGER, cent AS FLOAT, breite AS FLOAT, laut AS FLOAT, gleit AS FLOAT, vib AS FLOAT, keim AS INTEGER)
+    DIM v AS INTEGER
+    FOR v = 0 TO stimmen - 1
+        DIM lage AS FLOAT : lage = 0.0
+        IF stimmen > 1 THEN lage = 2.0 * v / (stimmen - 1) - 1.0
+        ' nach aussen hin weiter auseinander: so schwebt es, ohne zu leiern
+        DIM basis AS FLOAT : basis = f * 2.0 ^ ((lage * (0.55 + 0.45 * ABS(lage)) * cent) / 1200.0) / RATE
+        ' benachbarte Stimmen auf gegenueberliegende Seiten
+        DIM seite AS FLOAT : seite = breite * ABS(lage) * IIF(v MOD 2 = 0, 1.0, -1.0)
+        DIM g AS FLOAT : g = laut * (1.0 - 0.3 * ABS(lage)) / SQR(stimmen)
+        DIM gl AS FLOAT : gl = g * SQR(0.5 * (1.0 - seite)) * 1.414
+        DIM gr AS FLOAT : gr = g * SQR(0.5 * (1.0 + seite)) * 1.414
+        DIM p AS FLOAT : p = streu(keim * 31 + v * 7)
+        DIM vp AS FLOAT : vp = streu(keim * 17 + v) * 6.28
+        DIM vhz AS FLOAT : vhz = 4.9 + 0.5 * streu(keim + v * 3)
+        DIM i AS INTEGER : i = 0
+        WHILE i < n
+            DIM sek AS FLOAT : sek = i / 44100.0
+            DIM halb AS FLOAT : halb = gleit * EXP(-sek * 22.0)
+            IF vib > 0.0 THEN halb = halb + vib * CLAMP((sek - 0.3) * 2.5, 0.0, 1.0) * SIN(vp + sek * vhz * 6.2832)
+            DIM dt AS FLOAT : dt = basis * 2.0 ^ (halb / 12.0)
+            DIM inv AS FLOAT : inv = 1.0 / dt
+            DIM bis AS INTEGER : bis = MIN(i + 64, n)
+            DIM j AS INTEGER
+            FOR j = i TO bis - 1
+                p = p + dt
+                IF p >= 1.0 THEN p = p - 1.0
+                DIM y AS FLOAT : y = 2.0 * p - 1.0
+                IF p < dt THEN
+                    DIM a AS FLOAT : a = p * inv
+                    y = y - (a + a - a * a - 1.0)
+                ELSEIF p > 1.0 - dt THEN
+                    DIM b AS FLOAT : b = (p - 1.0) * inv
+                    y = y - (b * b + b + b + 1.0)
+                END IF
+                l[j] = l[j] + y * gl
+                r[j] = r[j] + y * gr
+            NEXT
+            i = bis
+        WEND
+    NEXT
+END SUB
+
+' Ein Teilton, der ausklingt: Sinus als Drehung (zwei Malnehmen je Wert statt
+' einem SIN), links und rechts um `dreh` versetzt -- das gibt Raum.
+SUB teilton(l AS ARRAY OF FLOAT, r AS ARRAY OF FLOAT, n AS INTEGER, f AS FLOAT, laut AS FLOAT, klingt AS FLOAT, dreh AS FLOAT)
+    IF f > 16000.0 THEN RETURN
+    DIM w AS FLOAT : w = 6.283185307 * f / RATE
+    DIM c AS FLOAT : c = COS(w)
+    DIM s AS FLOAT : s = SIN(w)
+    DIM ab AS FLOAT : ab = EXP(-1.0 / (klingt * RATE))
+    DIM x AS FLOAT : x = 1.0
+    DIM y AS FLOAT : y = 0.0
+    DIM g AS FLOAT : g = laut
+    DIM dc AS FLOAT : dc = COS(dreh)
+    DIM ds AS FLOAT : ds = SIN(dreh)
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 1
+        DIM nx AS FLOAT : nx = x * c - y * s
+        y = x * s + y * c
+        x = nx
+        l[i] = l[i] + y * g
+        r[i] = r[i] + (y * dc + x * ds) * g
+        g = g * ab
+    NEXT
+END SUB
+
+SUB rauschen(l AS ARRAY OF FLOAT, r AS ARRAY OF FLOAT, n AS INTEGER, laut AS FLOAT, keim AS INTEGER)
+    DIM x AS INTEGER : x = (keim * 7919 + 13) BAND 2147483647
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 1
+        x = (x * 1103515245 + 12345) BAND 2147483647
+        l[i] = l[i] + ((x SHR 7) / 8388608.0 - 1.0) * laut
+        x = (x * 1103515245 + 12345) BAND 2147483647
+        r[i] = r[i] + ((x SHR 7) / 8388608.0 - 1.0) * laut
+    NEXT
+END SUB
+
+' --- Filter ---------------------------------------------------------------------
+' Zustandsvariablen-Filter nach Simper: bleibt auch bei schnell wandernder
+' Grenzfrequenz stabil. Zwei hintereinander ergeben 24 dB je Oktave.
+'
+' Die Grenzfrequenz laeuft ueber eine eigene Huellkurve: in `an` Sekunden um
+' `oktaven` hinauf, dann mit der Zeitkonstante `ab` auf den Anteil `halt`.
+SUB tiefpass(v AS ARRAY OF FLOAT, n AS INTEGER, fc AS FLOAT, oktaven AS FLOAT, an AS FLOAT, ab AS FLOAT, halt AS FLOAT, guete AS FLOAT)
+    DIM a1 AS FLOAT
+    DIM a2 AS FLOAT
+    DIM b1 AS FLOAT
+    DIM b2 AS FLOAT
+    DIM k AS FLOAT : k = 1.0 / guete
+    DIM i AS INTEGER : i = 0
+    WHILE i < n
+        DIM sek AS FLOAT : sek = i / 44100.0
+        DIM e AS FLOAT
+        IF sek < an THEN
+            e = sek / an
+        ELSE
+            e = halt + (1.0 - halt) * EXP(-(sek - an) / ab)
+        END IF
+        DIM hz AS FLOAT : hz = CLAMP(fc * 2.0 ^ (oktaven * e), 20.0, 17500.0)
+        DIM g AS FLOAT : g = TAN(3.14159265 * hz / RATE)
+        DIM c1 AS FLOAT : c1 = 1.0 / (1.0 + g * (g + k))
+        DIM c2 AS FLOAT : c2 = g * c1
+        DIM c3 AS FLOAT : c3 = g * c2
+        ' die zweite Stufe ohne Resonanz
+        DIM d1 AS FLOAT : d1 = 1.0 / (1.0 + g * (g + 1.414))
+        DIM d2 AS FLOAT : d2 = g * d1
+        DIM d3 AS FLOAT : d3 = g * d2
+        DIM bis AS INTEGER : bis = MIN(i + 32, n)
+        DIM j AS INTEGER
+        FOR j = i TO bis - 1
+            DIM x AS FLOAT : x = v[j] - a2
+            DIM m AS FLOAT : m = c1 * a1 + c2 * x
+            DIM t AS FLOAT : t = a2 + c2 * a1 + c3 * x
+            a1 = 2.0 * m - a1
+            a2 = 2.0 * t - a2
+            x = t - b2
+            m = d1 * b1 + d2 * x
+            t = b2 + d2 * b1 + d3 * x
+            b1 = 2.0 * m - b1
+            b2 = 2.0 * t - b2
+            v[j] = t
+        NEXT
+        i = bis
+    WEND
+END SUB
+
+SUB hochpass(v AS ARRAY OF FLOAT, n AS INTEGER, fc AS FLOAT)
+    DIM g AS FLOAT : g = TAN(3.14159265 * fc / RATE)
+    DIM c1 AS FLOAT : c1 = 1.0 / (1.0 + g * (g + 1.414))
+    DIM c2 AS FLOAT : c2 = g * c1
+    DIM c3 AS FLOAT : c3 = g * c2
+    DIM a1 AS FLOAT
+    DIM a2 AS FLOAT
+    DIM j AS INTEGER
+    FOR j = 0 TO n - 1
+        DIM e AS FLOAT : e = v[j]
+        DIM x AS FLOAT : x = e - a2
+        DIM m AS FLOAT : m = c1 * a1 + c2 * x
+        DIM t AS FLOAT : t = a2 + c2 * a1 + c3 * x
+        a1 = 2.0 * m - a1
+        a2 = 2.0 * t - a2
+        v[j] = e - 1.414 * m - t
+    NEXT
+END SUB
+
+' Bandpass, dessen Mitte von f1 nach f2 wandert (in `dauer` Sekunden)
+SUB bandpass(v AS ARRAY OF FLOAT, n AS INTEGER, f1 AS FLOAT, f2 AS FLOAT, dauer AS FLOAT, guete AS FLOAT)
+    DIM a1 AS FLOAT
+    DIM a2 AS FLOAT
+    DIM k AS FLOAT : k = 1.0 / guete
+    DIM i AS INTEGER : i = 0
+    WHILE i < n
+        DIM w AS FLOAT : w = CLAMP(i / 44100.0 / dauer, 0.0, 1.0)
+        DIM g AS FLOAT : g = TAN(3.14159265 * CLAMP(f1 * (f2 / f1) ^ w, 20.0, 17500.0) / RATE)
+        DIM c1 AS FLOAT : c1 = 1.0 / (1.0 + g * (g + k))
+        DIM c2 AS FLOAT : c2 = g * c1
+        DIM c3 AS FLOAT : c3 = g * c2
+        DIM bis AS INTEGER : bis = MIN(i + 32, n)
+        DIM j AS INTEGER
+        FOR j = i TO bis - 1
+            DIM x AS FLOAT : x = v[j] - a2
+            DIM m AS FLOAT : m = c1 * a1 + c2 * x
+            DIM t AS FLOAT : t = a2 + c2 * a1 + c3 * x
+            a1 = 2.0 * m - a1
+            a2 = 2.0 * t - a2
+            v[j] = m * k
+        NEXT
+        i = bis
+    WEND
+END SUB
+
+' Chor: die Formanten der Stimme, vier Bandpaesse nebeneinander. `auf` geht
+' vom geschlossenen "uh" (0) zum offenen "ah" (1) -- die Stimme oeffnet sich
+' ueber die ersten zwei Sekunden der Note.
+SUB formanten(v AS ARRAY OF FLOAT, n AS INTEGER, vonAuf AS FLOAT, bisAuf AS FLOAT)
+    DIM a1[4] AS FLOAT
+    DIM a2[4] AS FLOAT
+    DIM c1[4] AS FLOAT
+    DIM c2[4] AS FLOAT
+    DIM c3[4] AS FLOAT
+    DIM gg[4] AS FLOAT
+    DIM uf AS ARRAY OF FLOAT : uf = [330.0, 780.0, 2300.0, 3300.0]
+    DIM af AS ARRAY OF FLOAT : af = [760.0, 1180.0, 2700.0, 3500.0]
+    DIM ug AS ARRAY OF FLOAT : ug = [1.0, 0.35, 0.05, 0.03]
+    DIM ag AS ARRAY OF FLOAT : ag = [1.0, 0.65, 0.28, 0.16]
+    DIM i AS INTEGER : i = 0
+    DIM q AS INTEGER
+    WHILE i < n
+        DIM w AS FLOAT : w = vonAuf + (bisAuf - vonAuf) * CLAMP(i / 88200.0, 0.0, 1.0)
+        FOR q = 0 TO 3
+            DIM f AS FLOAT : f = uf[q] + (af[q] - uf[q]) * w
+            DIM g AS FLOAT : g = TAN(3.14159265 * f / RATE)
+            DIM k AS FLOAT : k = 0.13 + 0.02 * q
+            c1[q] = 1.0 / (1.0 + g * (g + k))
+            c2[q] = g * c1[q]
+            c3[q] = g * c2[q]
+            gg[q] = (ug[q] + (ag[q] - ug[q]) * w) * k
+        NEXT
+        DIM bis AS INTEGER : bis = MIN(i + 64, n)
+        DIM j AS INTEGER
+        FOR j = i TO bis - 1
+            DIM e AS FLOAT : e = v[j]
+            DIM s AS FLOAT : s = e * 0.03
+            FOR q = 0 TO 3
+                DIM x AS FLOAT : x = e - a2[q]
+                DIM m AS FLOAT : m = c1[q] * a1[q] + c2[q] * x
+                DIM t AS FLOAT : t = a2[q] + c2[q] * a1[q] + c3[q] * x
+                a1[q] = 2.0 * m - a1[q]
+                a2[q] = 2.0 * t - a2[q]
+                s = s + m * gg[q]
+            NEXT
+            v[j] = s
+        NEXT
+        i = bis
+    WEND
+END SUB
+
+' Saettigung: rundet Spitzen ab und macht Obertoene -- warm statt laut
+SUB saettigen(v AS ARRAY OF FLOAT, n AS INTEGER, treib AS FLOAT)
+    DIM j AS INTEGER
+    FOR j = 0 TO n - 1
+        DIM x AS FLOAT : x = CLAMP(v[j] * treib, -3.0, 3.0)
+        v[j] = x * (27.0 + x * x) / (27.0 + 9.0 * x * x)
+    NEXT
+END SUB
+
+' Huellkurve: Anstieg `an`, Abfall `ab` (Zeitkonstante) auf `halt`, gehalten
+' bis `n0` Abtastwerte, dann Ausklang mit der Zeitkonstante `aus`.
+SUB huelle(l AS ARRAY OF FLOAT, r AS ARRAY OF FLOAT, n AS INTEGER, n0 AS INTEGER, an AS FLOAT, ab AS FLOAT, halt AS FLOAT, aus AS FLOAT)
+    DIM na AS INTEGER : na = MAX(1, INT(an * RATE))
+    DIM fa AS FLOAT : fa = EXP(-1.0 / (ab * RATE))
+    DIM fr AS FLOAT : fr = EXP(-1.0 / (aus * RATE))
+    DIM e AS FLOAT : e = 0.0
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 1
+        IF i >= n0 THEN
+            e = e * fr
+        ELSEIF i < na THEN
+            DIM w AS FLOAT : w = i / na
+            e = w * (2.0 - w)
+        ELSE
+            e = halt + (e - halt) * fa
+        END IF
+        ' die letzten Werte sicher auf null -- sonst knackt das Ende
+        IF n - i < 256 THEN
+            l[i] = l[i] * e * (n - i) / 256.0 : r[i] = r[i] * e * (n - i) / 256.0
+        ELSE
+            l[i] = l[i] * e : r[i] = r[i] * e
+        END IF
+    NEXT
+END SUB
+
+' --- Seitenkette -------------------------------------------------------------------
+' Die Bassdrum drueckt alles andere kurz weg: eine Kurve ueber eine Viertel,
+' 0 auf dem Schlag, nach gut der Haelfte wieder 1.
+SUB pumpeBauen(p AS ARRAY OF FLOAT)
+    DIM i AS INTEGER
+    FOR i = 0 TO SCHLAG_N - 1
+        DIM x AS FLOAT : x = CLAMP((i / SCHLAG_N - 0.04) / 0.62, 0.0, 1.0)
+        p[i] = x * x * (3.0 - 2.0 * x)
+        ' kurz vor dem naechsten Schlag schon wieder hinunter, gegen das Knacken
+        IF SCHLAG_N - i < 200 THEN p[i] = (SCHLAG_N - i) / 200.0
+    NEXT
+END SUB
+
+' Die fertige Stimme ins Fenster mischen, ab Abtastwert `ab`. `tief` ist die
+' Tiefe der Seitenkette (0 = keine). Das Fenster beginnt immer auf einem Takt.
+SUB mischen(zl AS ARRAY OF FLOAT, zr AS ARRAY OF FLOAT, l AS ARRAY OF FLOAT, r AS ARRAY OF FLOAT, n AS INTEGER, ab AS INTEGER, laut AS FLOAT, pan AS FLOAT, tief AS FLOAT, p AS ARRAY OF FLOAT)
+    IF laut <= 0.0 THEN RETURN
+    DIM gl AS FLOAT : gl = laut * MIN(1.0, 1.0 - pan)
+    DIM gr AS FLOAT : gr = laut * MIN(1.0, 1.0 + pan)
+    DIM i AS INTEGER
+    DIM bis AS INTEGER : bis = MIN(n, FENSTER_N - ab) - 1
+    IF tief <= 0.0 THEN
+        FOR i = 0 TO bis
+            zl[ab + i] = zl[ab + i] + l[i] * gl
+            zr[ab + i] = zr[ab + i] + r[i] * gr
+        NEXT
+    ELSE
+        FOR i = 0 TO bis
+            DIM g AS FLOAT : g = 1.0 - tief + tief * p[(ab + i) MOD SCHLAG_N]
+            zl[ab + i] = zl[ab + i] + l[i] * gl * g
+            zr[ab + i] = zr[ab + i] + r[i] * gr * g
+        NEXT
+    END IF
+END SUB
+
+' --- Echo -----------------------------------------------------------------------------
+' Ping-Pong in punktierten Achteln: links hinein, rechts zurueck. In der
+' Schleife liegen Hoch- und Tiefpass, jede Wiederholung wird damit weicher.
+CONST ECHO_N = 15264
+SUB echoRechnen(el AS ARRAY OF FLOAT, er AS ARRAY OF FLOAT, hl AS ARRAY OF FLOAT, hr AS ARRAY OF FLOAT, pl AS ARRAY OF FLOAT, pr AS ARRAY OF FLOAT, z AS ARRAY OF FLOAT, n AS INTEGER, zurueck AS FLOAT)
+    DIM i AS INTEGER
+    DIM k AS INTEGER : k = INT(z[0])
+    DIM a AS FLOAT : a = z[1]
+    DIM b AS FLOAT : b = z[2]
+    DIM c AS FLOAT : c = z[3]
+    DIM d AS FLOAT : d = z[4]
+    FOR i = 0 TO n - 1
+        DIM xl AS FLOAT : xl = pl[k]
+        DIM xr AS FLOAT : xr = pr[k]
+        ' Tiefpass um 4,5 kHz, Hochpass um 250 Hz
+        a = a + 0.47 * (xl - a) : c = c + 0.035 * (a - c)
+        b = b + 0.47 * (xr - b) : d = d + 0.035 * (b - d)
+        xl = a - c : xr = b - d
+        ' ueber Kreuz
+        pl[k] = el[i] * 0.8 + er[i] * 0.2 + xr * zurueck
+        pr[k] = er[i] * 0.3 + xl * zurueck
+        k = k + 1
+        IF k >= ECHO_N THEN k = 0
+        el[i] = xl : er[i] = xr
+        hl[i] = hl[i] + xl * 0.3 : hr[i] = hr[i] + xr * 0.3
+    NEXT
+    z[0] = k : z[1] = a : z[2] = b : z[3] = c : z[4] = d
+END SUB
+
+' --- Hall ------------------------------------------------------------------------------
+' Acht Verzoegerungen, die sich gegenseitig speisen (Feedback Delay Network
+' mit Householder-Matrix), davor vier Allpaesse je Seite, die den Einsatz
+' verwischen. Vier der Laufzeiten schwanken ganz leicht -- sonst hoert man
+' einzelne Toene im Nachhall stehen. `nach` ist die Nachhallzeit in Sekunden.
+SUB hallRechnen(hl AS ARRAY OF FLOAT, hr AS ARRAY OF FLOAT, fd AS ARRAY OF FLOAT, ap AS ARRAY OF FLOAT, pl AS ARRAY OF FLOAT, pr AS ARRAY OF FLOAT, z AS ARRAY OF FLOAT, n AS INTEGER, nach AS FLOAT)
+    DIM lang AS ARRAY OF INTEGER : lang = [2137, 2557, 2999, 3433, 3989, 4583, 5273, 6047]
+    DIM apN AS ARRAY OF INTEGER : apN = [229, 673, 431, 1097, 251, 641, 463, 1063]
+    DIM g[8] AS FLOAT
+    DIM lp[8] AS FLOAT
+    DIM o[8] AS FLOAT
+    DIM q AS INTEGER
+    FOR q = 0 TO 7
+        g[q] = 10.0 ^ (-3.0 * lang[q] / (RATE * nach))
+        lp[q] = z[q]
+    NEXT
+    DIM k AS INTEGER : k = INT(z[8])
+    DIM ph AS FLOAT : ph = z[9]
+    DIM hpL AS FLOAT : hpL = z[10]
+    DIM hpR AS FLOAT : hpR = z[11]
+    DIM m0 AS FLOAT
+    DIM m1 AS FLOAT
+    ' ein langer Hall sammelt mehr Kraft: ausgleichen, damit er nur laenger
+    ' wird und nicht lauter
+    DIM zug AS FLOAT : zug = 0.5 / SQR(nach)
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 1
+        ' die Schwankung genuegt alle 16 Werte
+        IF i MOD 16 = 0 THEN
+            ph = ph + 0.00137
+            m0 = 18.0 + 16.0 * SIN(ph * 1.3)
+            m1 = 18.0 + 16.0 * SIN(ph * 1.9 + 1.7)
+        END IF
+        ' 26 ms Vorlauf, Hochpass um 180 Hz (der Bass bleibt trocken)
+        DIM a AS FLOAT : a = pl[(k - 1150) BAND 4095]
+        DIM b AS FLOAT : b = pr[(k - 1150) BAND 4095]
+        pl[k BAND 4095] = hl[i]
+        pr[k BAND 4095] = hr[i]
+        hpL = hpL + 0.0255 * (a - hpL) : a = a - hpL
+        hpR = hpR + 0.0255 * (b - hpR) : b = b - hpR
+        FOR q = 0 TO 3
+            DIM ia AS INTEGER : ia = q * 4096
+            DIM y AS FLOAT : y = ap[ia + ((k - apN[q]) BAND 4095)]
+            DIM w AS FLOAT : w = a + 0.62 * y
+            ap[ia + (k BAND 4095)] = w
+            a = y - 0.62 * w
+            ia = ia + 16384
+            y = ap[ia + ((k - apN[q + 4]) BAND 4095)]
+            w = b + 0.62 * y
+            ap[ia + (k BAND 4095)] = w
+            b = y - 0.62 * w
+        NEXT
+        DIM summe AS FLOAT : summe = 0.0
+        FOR q = 0 TO 7
+            DIM x AS FLOAT
+            IF q >= 4 THEN
+                DIM ver AS FLOAT : ver = lang[q] + IIF(q MOD 2 = 0, m0, m1)
+                DIM vi AS INTEGER : vi = INT(ver)
+                DIM vf AS FLOAT : vf = ver - vi
+                x = fd[q * 8192 + ((k - vi) BAND 8191)] * (1.0 - vf) + fd[q * 8192 + ((k - vi - 1) BAND 8191)] * vf
+            ELSE
+                x = fd[q * 8192 + ((k - lang[q]) BAND 8191)]
+            END IF
+            ' Hoehen klingen schneller aus als Tiefen, wie in einem echten Raum
+            lp[q] = lp[q] + 0.42 * (x - lp[q])
+            o[q] = lp[q] * g[q]
+            summe = summe + o[q]
+        NEXT
+        summe = summe * 0.25
+        FOR q = 0 TO 7
+            fd[q * 8192 + (k BAND 8191)] = o[q] - summe + IIF(q MOD 2 = 0, a, b) * 0.5
+        NEXT
+        hl[i] = (o[0] - o[2] + o[4] - o[6] + 0.4 * o[1]) * zug
+        hr[i] = (o[1] - o[3] + o[5] - o[7] + 0.4 * o[0]) * zug
+        k = k + 1
+    NEXT
+    FOR q = 0 TO 7
+        z[q] = lp[q]
+    NEXT
+    z[8] = k : z[9] = ph : z[10] = hpL : z[11] = hpR
+END SUB
+
+' --- Summe --------------------------------------------------------------------------------
+' Musik + Hall + Echo durch das grosse Filter (je Takt eine Grenzfrequenz,
+' dazwischen gleitend: unter Wasser ist alles dumpf), dazu das Schlagzeug.
+' Unter 120 Hz wird die Summe mono. Dann ein ruhiger Kompressor und ein
+' Begrenzer, der drei Millisekunden vorausschaut.
+CONST VORAUS = 128
+SUB summeRechnen(ml AS ARRAY OF FLOAT, mr AS ARRAY OF FLOAT, dl AS ARRAY OF FLOAT, dr AS ARRAY OF FLOAT, hl AS ARRAY OF FLOAT, hr AS ARRAY OF FLOAT, el AS ARRAY OF FLOAT, er AS ARRAY OF FLOAT, n AS INTEGER, grenzen AS ARRAY OF FLOAT, trommel AS ARRAY OF FLOAT, duck AS ARRAY OF FLOAT, fader AS ARRAY OF FLOAT, p AS ARRAY OF FLOAT, z AS ARRAY OF FLOAT, yl AS ARRAY OF FLOAT, yr AS ARRAY OF FLOAT)
+    DIM a1 AS FLOAT : a1 = z[0]
+    DIM a2 AS FLOAT : a2 = z[1]
+    DIM b1 AS FLOAT : b1 = z[2]
+    DIM b2 AS FLOAT : b2 = z[3]
+    DIM t1 AS FLOAT : t1 = z[4]
+    DIM t2 AS FLOAT : t2 = z[5]
+    DIM u1 AS FLOAT : u1 = z[6]
+    DIM u2 AS FLOAT : u2 = z[7]
+    DIM seit AS FLOAT : seit = z[8]
+    DIM pegel AS FLOAT : pegel = z[9]
+    DIM grenz AS FLOAT : grenz = IIF(z[10] > 0.0, z[10], 1.0)
+    DIM spitze AS FLOAT : spitze = z[11]
+    DIM k AS INTEGER : k = INT(z[12])
+    DIM dcL AS FLOAT : dcL = z[13]
+    DIM dcR AS FLOAT : dcR = z[14]
+    DIM i AS INTEGER : i = 0
+    WHILE i < n
+        DIM t AS INTEGER : t = i \ TAKT_N
+        DIM w AS FLOAT : w = (i - t * TAKT_N) / TAKT_N
+        ' Musikfilter
+        DIM hz AS FLOAT : hz = grenzen[t] * (grenzen[t + 1] / grenzen[t]) ^ w
+        DIM g AS FLOAT : g = TAN(3.14159265 * CLAMP(hz, 30.0, 18000.0) / RATE)
+        DIM c1 AS FLOAT : c1 = 1.0 / (1.0 + g * (g + 1.2))
+        DIM c2 AS FLOAT : c2 = g * c1
+        DIM c3 AS FLOAT : c3 = g * c2
+        ' Schlagzeugfilter
+        DIM hd AS FLOAT : hd = trommel[t] * (trommel[t + 1] / trommel[t]) ^ w
+        DIM e AS FLOAT : e = TAN(3.14159265 * CLAMP(hd, 30.0, 18000.0) / RATE)
+        DIM e1 AS FLOAT : e1 = 1.0 / (1.0 + e * (e + 1.414))
+        DIM e2 AS FLOAT : e2 = e * e1
+        DIM e3 AS FLOAT : e3 = e * e2
+        DIM tief AS FLOAT : tief = duck[t]
+        DIM fa AS FLOAT : fa = (fader[t] + (fader[t + 1] - fader[t]) * w) * 1.12
+        ' Verstaerkung des Kompressors (sanft, ueber -13 dB)
+        DIM laut AS FLOAT : laut = SQR(pegel)
+        DIM komp AS FLOAT : komp = 1.0
+        IF laut > 0.22 THEN komp = (laut / 0.22) ^ -0.4
+        DIM bis AS INTEGER : bis = MIN(i + 64, n)
+        DIM j AS INTEGER
+        FOR j = i TO bis - 1
+            DIM du AS FLOAT : du = 1.0 - tief + tief * p[j MOD SCHLAG_N]
+            DIM xl AS FLOAT : xl = ml[j] + (hl[j] + el[j] * 0.8) * du
+            DIM xr AS FLOAT : xr = mr[j] + (hr[j] + er[j] * 0.8) * du
+            DIM v AS FLOAT : v = xl - a2
+            DIM m AS FLOAT : m = c1 * a1 + c2 * v
+            DIM s AS FLOAT : s = a2 + c2 * a1 + c3 * v
+            a1 = 2.0 * m - a1 : a2 = 2.0 * s - a2
+            xl = s
+            v = xr - b2
+            m = c1 * b1 + c2 * v
+            s = b2 + c2 * b1 + c3 * v
+            b1 = 2.0 * m - b1 : b2 = 2.0 * s - b2
+            xr = s
+            v = dl[j] - t2
+            m = e1 * t1 + e2 * v
+            s = t2 + e2 * t1 + e3 * v
+            t1 = 2.0 * m - t1 : t2 = 2.0 * s - t2
+            xl = xl + s
+            v = dr[j] - u2
+            m = e1 * u1 + e2 * v
+            s = u2 + e2 * u1 + e3 * v
+            u1 = 2.0 * m - u1 : u2 = 2.0 * s - u2
+            xr = xr + s
+            ' Gleichanteil und alles unter 20 Hz heraus
+            dcL = dcL + 0.0028 * (xl - dcL) : xl = xl - dcL
+            dcR = dcR + 0.0028 * (xr - dcR) : xr = xr - dcR
+            ' unten mono: die Seite erst ab 120 Hz
+            DIM mitte AS FLOAT : mitte = (xl + xr) * 0.5
+            DIM rand AS FLOAT : rand = (xl - xr) * 0.5
+            seit = seit + 0.017 * (rand - seit)
+            rand = (rand - seit) * 1.12
+            xl = (mitte + rand) * komp : xr = (mitte - rand) * komp
+            DIM q AS FLOAT : q = mitte * mitte
+            pegel = pegel + IIF(q > pegel, 0.0007, 0.00012) * (q - pegel)
+            ' Begrenzer: sofort herunter (der Ton kommt VORAUS Werte spaeter),
+            ' langsam wieder hinauf
+            xl = xl * fa : xr = xr * fa
+            DIM h AS FLOAT : h = MAX(ABS(xl), ABS(xr))
+            spitze = MAX(h, spitze * 0.99993)
+            DIM ziel AS FLOAT : ziel = IIF(spitze > 0.93, 0.93 / spitze, 1.0)
+            grenz = grenz + IIF(ziel < grenz, 0.035, 0.0004) * (ziel - grenz)
+            DIM ol AS FLOAT : ol = yl[k] * grenz
+            DIM orr AS FLOAT : orr = yr[k] * grenz
+            yl[k] = xl : yr[k] = xr
+            k = k + 1
+            IF k >= VORAUS THEN k = 0
+            ' die fertigen Werte zurueck in den Musikbus; packen schreibt sie weg
+            ml[j] = CLAMP(ol, -0.98, 0.98) * 32767.0
+            mr[j] = CLAMP(orr, -0.98, 0.98) * 32767.0
+        NEXT
+        i = bis
+    WEND
+    z[0] = a1 : z[1] = a2 : z[2] = b1 : z[3] = b2 : z[4] = t1 : z[5] = t2 : z[6] = u1 : z[7] = u2
+    z[8] = seit : z[9] = pegel : z[10] = grenz : z[11] = spitze : z[12] = k : z[13] = dcL : z[14] = dcR
+END SUB
+
+' Nach 16 Bit, links und rechts im Wechsel. Zwei Stereowerte passen in eine
+' 64-Bit-Zahl: ein Aufruf statt vier, das spart drei Viertel der Zeit.
+SUB packen(l AS ARRAY OF FLOAT, r AS ARRAY OF FLOAT, n AS INTEGER, aus AS BUFFER, ab AS INTEGER)
+    DIM i AS INTEGER
+    FOR i = 0 TO n - 2 STEP 2
+        DIM a AS INTEGER : a = INT(l[i]) BAND 65535
+        DIM b AS INTEGER : b = INT(r[i]) BAND 65535
+        DIM c AS INTEGER : c = INT(l[i + 1]) BAND 65535
+        BUFFER_SET_I64(aus, ab + i * 4, a + b * 65536 + c * 4294967296 + INT(r[i + 1]) * 281474976710656)
+    NEXT
+END SUB
+
+' Den Ausklang nach vorn holen, dahinter Stille
+SUB ruecken(v AS ARRAY OF FLOAT)
+    DIM i AS INTEGER
+    FOR i = 0 TO FENSTER_N - BLOCK_N - 1
+        v[i] = v[i + BLOCK_N]
+    NEXT
+    FOR i = FENSTER_N - BLOCK_N TO FENSTER_N - 1
+        v[i] = 0.0
+    NEXT
+END SUB
+
+' --- Das Studio --------------------------------------------------------------------------
+' Alles, was einen Zustand hat, steckt in einem Objekt: das Fenster mit den
+' Bussen, die Verzoegerungen von Echo und Hall, der Kompressor. So kann ein
+' Hintergrundauftrag (TASK_START, eigener Prozess, sieht keine Globalen)
+' sein eigenes Studio anlegen und ein Stueck der Spur rechnen.
+CLASS Studio
+    ' Busse: Musik, Schlagzeug, und die Zuspielwege zu Hall und Echo
+    DIM muL AS ARRAY OF FLOAT
+    DIM muR AS ARRAY OF FLOAT
+    DIM drL AS ARRAY OF FLOAT
+    DIM drR AS ARRAY OF FLOAT
+    DIM haL AS ARRAY OF FLOAT
+    DIM haR AS ARRAY OF FLOAT
+    DIM ecL AS ARRAY OF FLOAT
+    DIM ecR AS ARRAY OF FLOAT
+    ' die Stimme, die gerade entsteht
+    DIM vL AS ARRAY OF FLOAT
+    DIM vR AS ARRAY OF FLOAT
+    DIM pumpe AS ARRAY OF FLOAT
+    ' Echo
+    DIM epL AS ARRAY OF FLOAT
+    DIM epR AS ARRAY OF FLOAT
+    DIM eZ AS ARRAY OF FLOAT
+    ' Hall: 8 * 8192 Verzoegerung, 8 * 4096 Allpass, Vorlauf
+    DIM fdn AS ARRAY OF FLOAT
+    DIM allp AS ARRAY OF FLOAT
+    DIM vorL AS ARRAY OF FLOAT
+    DIM vorR AS ARRAY OF FLOAT
+    DIM hZ AS ARRAY OF FLOAT
+    ' Summe
+    DIM sZ AS ARRAY OF FLOAT
+    DIM liL AS ARRAY OF FLOAT
+    DIM liR AS ARRAY OF FLOAT
+
+    SUB Init()
+        muL = feld(FENSTER_N)
+        muR = feld(FENSTER_N)
+        drL = feld(FENSTER_N)
+        drR = feld(FENSTER_N)
+        haL = feld(FENSTER_N)
+        haR = feld(FENSTER_N)
+        ecL = feld(FENSTER_N)
+        ecR = feld(FENSTER_N)
+        vL = feld(STIMME_N)
+        vR = feld(STIMME_N)
+        pumpe = feld(SCHLAG_N)
+        epL = feld(ECHO_N)
+        epR = feld(ECHO_N)
+        eZ = feld(8)
+        fdn = feld(65536)
+        allp = feld(32768)
+        vorL = feld(4096)
+        vorR = feld(4096)
+        hZ = feld(32)
+        sZ = feld(32)
+        liL = feld(VORAUS)
+        liR = feld(VORAUS)
+        pumpeBauen(pumpe)
+    END SUB
+
+    SUB insMusik(n AS INTEGER, ab AS INTEGER, laut AS FLOAT, pan AS FLOAT, hall AS FLOAT, echo AS FLOAT, tief AS FLOAT)
+        mischen(muL, muR, vL, vR, n, ab, laut, pan, tief, pumpe)
+        mischen(haL, haR, vL, vR, n, ab, laut * hall, pan, tief, pumpe)
+        mischen(ecL, ecR, vL, vR, n, ab, laut * echo, pan, tief, pumpe)
+    END SUB
+
+    SUB insSchlagzeug(n AS INTEGER, ab AS INTEGER, laut AS FLOAT, pan AS FLOAT, hall AS FLOAT)
+        mischen(drL, drR, vL, vR, n, ab, laut, pan, 0.0, pumpe)
+        mischen(haL, haR, vL, vR, n, ab, laut * hall, pan, 0.0, pumpe)
+    END SUB
+
+    ' Ein volles Fenster durch die Effekte, `n` Werte ab `ausAb` in den Puffer.
+    ' grenzen/trommel/fader haben neun Eintraege (acht Takte und der Anfang des
+    ' neunten), duck acht.
+    SUB blockFertig(n AS INTEGER, grenzen AS ARRAY OF FLOAT, trommel AS ARRAY OF FLOAT, duck AS ARRAY OF FLOAT, fader AS ARRAY OF FLOAT, nachhall AS FLOAT, aus AS BUFFER, ausAb AS INTEGER)
+        echoRechnen(ecL, ecR, haL, haR, epL, epR, eZ, n, 0.52)
+        hallRechnen(haL, haR, fdn, allp, vorL, vorR, hZ, n, nachhall)
+        summeRechnen(muL, muR, drL, drR, haL, haR, ecL, ecR, n, grenzen, trommel, duck, fader, pumpe, sZ, liL, liR)
+        packen(muL, muR, n, aus, ausAb)
+        ruecken(muL) : ruecken(muR) : ruecken(drL) : ruecken(drR)
+        ruecken(haL) : ruecken(haR) : ruecken(ecL) : ruecken(ecR)
+    END SUB
+END CLASS
+
+' === END IMPORT klang.dh ===
+
+CONST TAKTE = 148
+
+' Die Abschnitte, in Takten
+CONST AB_MOND = 0          ' das Meer bei Mondlicht
+CONST AB_TAUCHEN = 8       ' hinab
+CONST AB_QUALLEN = 16      ' Bassdrum und Bass setzen ein
+CONST AB_SCHWARM = 32      ' erster Hoehepunkt
+CONST AB_WAL = 48          ' die grosse Ruhe: der Wal singt
+CONST AB_HINAUF = 64       ' Aufstieg zur Oberflaeche
+CONST AB_STERNE = 72       ' durch die Oberflaeche in die Sterne
+CONST AB_SCHWEBEN = 104    ' Saeure und Bass, schwerelos
+CONST AB_LICHT = 120       ' das Thema, hell gefaerbt
+CONST AB_AUS = 136         ' Ausklang
+
+CONST KICK_N = 17000
+
+' Die Noten: was wann erklingt. Davon haengt auch das Bild ab -- es fragt
+' dieselben Tafeln wie die Instrumente.
+CLASS Partitur
+    ' --- Harmonie ---------------------------------------------------------------------
+    ' Je zwei Takte ein Akkord. 0..7: fis-Moll7, D-add9, A-add9, E-add9, h-Moll7,
+    ' D, A/Cis, E. 8..15 faerben dasselbe Thema um: D-add9, A-sus4, fis-Moll7, E,
+    ' h-Moll7, D6, fis-Moll7, E -- das Thema bleibt stehen, der Boden darunter
+    ' wird hell. 16: der Schlussakkord, A-Dur mit None.
+    '
+    ' Die Lagen weichen dem Thema aus: kein Ton liegt einen Halbton (oder eine
+    ' kleine None) neben einem Themen- oder Gegenstimmenton, der zugleich
+    ' klingt. Darum hat das Arpeggio eine eigene Tafel -- es spielt in der
+    ' Oktave des Themas.
+    DIM akkord AS ARRAY OF INTEGER
+    DIM zupfAkkord AS ARRAY OF INTEGER
+    DIM grund AS ARRAY OF INTEGER
+
+    FUNCTION akkordNr(t AS INTEGER) AS INTEGER
+        IF t < AB_STERNE THEN RETURN (t \ 2) MOD 8
+        IF t < AB_LICHT THEN RETURN ((t - AB_STERNE) \ 2) MOD 8
+        IF t < AB_AUS THEN RETURN 8 + ((t - AB_LICHT) \ 2) MOD 8
+        IF t < AB_AUS + 8 THEN RETURN 8 + ((t - AB_AUS) \ 2)
+        RETURN 16
+    END FUNCTION
+
+    ' Ton k des Akkords, ueber die Oktaven weitergezaehlt
+    FUNCTION akkTon(nr AS INTEGER, k AS INTEGER) AS INTEGER
+        RETURN akkord[nr * 4 + k MOD 4] + 12 * (k \ 4)
+    END FUNCTION
+
+    FUNCTION zupfTon(nr AS INTEGER, k AS INTEGER) AS INTEGER
+        RETURN zupfAkkord[nr * 4 + k MOD 4] + 12 * (k \ 4)
+    END FUNCTION
+
+    ' Die zweite Stimme unter dem Thema: der naechste Akkordton, der mindestens
+    ' eine Terz und hoechstens eine Sexte tiefer liegt (kein Tritonus)
+    FUNCTION zweiteStimme(nr AS INTEGER, ton AS INTEGER) AS INTEGER
+        DIM d AS INTEGER
+        DIM k AS INTEGER
+        FOR d = 3 TO 9
+            IF d = 6 THEN CONTINUE
+            FOR k = 0 TO 3
+                IF (ton - d - akkord[nr * 4 + k]) MOD 12 = 0 THEN RETURN ton - d
+            NEXT
+        NEXT
+        ' kein Akkordton passt (gis ueber D): die grosse Terz, das ist das e
+        RETURN ton - 4
+    END FUNCTION
+
+    ' --- Das Thema -----------------------------------------------------------------------
+    ' Sechzehn Takte zu je acht Achteln; 0 = Pause, -1 = der Ton klingt weiter.
+    ' Es beginnt mit einem Fall und einem grossen Sprung hinauf (a - fis), atmet
+    ' aus, und jede Viertaktgruppe beginnt ein Stueck hoeher, bis zum hohen cis.
+    DIM thema AS ARRAY OF INTEGER
+
+    ' Die Gegenstimme in halben Noten: wo das Thema springt, bleibt sie liegen
+    DIM gegen AS ARRAY OF INTEGER
+
+    ' Laenge eines Thementons in Achteln
+    FUNCTION themaLang(pos AS INTEGER) AS INTEGER
+        DIM k AS INTEGER : k = 1
+        WHILE pos + k < LEN(thema) AND thema[(pos + k) MOD LEN(thema)] = -1
+            k = k + 1
+        WEND
+        RETURN k
+    END FUNCTION
+
+    ' Wer das Thema gerade singt: welcher Takt des Themas in Takt t erklingt,
+    ' -1 = keiner. Auch die Bilder fragen hier.
+    FUNCTION themaTakt(t AS INTEGER) AS INTEGER
+        IF t >= AB_SCHWARM AND t < AB_WAL THEN RETURN t - AB_SCHWARM
+        IF t >= AB_WAL AND t < AB_HINAUF THEN RETURN t - AB_WAL
+        IF t >= AB_HINAUF AND t < AB_STERNE THEN RETURN t - AB_HINAUF
+        IF t >= AB_STERNE AND t < AB_SCHWEBEN THEN RETURN (t - AB_STERNE) MOD 16
+        IF t >= AB_SCHWEBEN + 8 AND t < AB_LICHT THEN RETURN t - AB_SCHWEBEN
+        IF t >= AB_LICHT AND t < AB_AUS THEN RETURN t - AB_LICHT
+        IF t >= AB_AUS AND t < AB_AUS + 8 THEN RETURN t - AB_AUS
+        RETURN -1
+    END FUNCTION
+
+    ' Spielt in Takt t auf Viertel v die Bassdrum? Am Ende der Abschnitte setzt
+    ' sie aus -- die Luecke vor dem Einsatz ist der halbe Einsatz.
+    FUNCTION kickAn(t AS INTEGER, v AS INTEGER) AS BOOLEAN
+        IF t >= 12 AND t < AB_QUALLEN THEN RETURN v < 3 OR t < 15
+        IF t >= AB_QUALLEN AND t < AB_WAL THEN RETURN NOT ((t = 31 OR t = 47) AND v >= 2)
+        IF t >= AB_STERNE AND t < AB_SCHWEBEN THEN RETURN NOT ((t = 87 AND v = 3) OR (t = 103 AND v >= 1))
+        IF t >= AB_SCHWEBEN + 4 AND t < AB_LICHT THEN RETURN NOT (t >= 118)
+        IF t >= AB_LICHT AND t < AB_AUS THEN RETURN TRUE
+        RETURN FALSE
+    END FUNCTION
+
+    ' Das Arpeggio: hohe Toene im Muster 3-3-3-3-2-2 gegen den geraden Schlag,
+    ' dazwischen die Akkordtoene abwaerts
+    DIM arpMuster AS ARRAY OF INTEGER
+    DIM saeure AS ARRAY OF INTEGER
+
+    ' Die Rufe der Wale: Takt, Sechzehntel, welcher Ruf, Lautstaerke, Seite.
+    ' Auch die Bilder fragen hier -- wer ruft, der leuchtet.
+    DIM rufTakt AS ARRAY OF INTEGER
+    DIM rufSchritt AS ARRAY OF INTEGER
+    DIM rufWeg AS ARRAY OF INTEGER
+    DIM rufLaut AS ARRAY OF FLOAT
+    DIM rufPan AS ARRAY OF FLOAT
+
+    ' --- Das grosse Filter -------------------------------------------------------------------
+    ' Grenzfrequenz der Musik am Anfang von Takt t; dazwischen gleitet sie.
+    FUNCTION wegZwischen(t AS INTEGER, von AS INTEGER, bis AS INTEGER, f1 AS FLOAT, f2 AS FLOAT) AS FLOAT
+        RETURN f1 * (f2 / f1) ^ CLAMP((t - von) / (bis - von), 0.0, 1.0)
+    END FUNCTION
+
+    FUNCTION musikGrenze(t AS INTEGER) AS FLOAT
+        IF t < AB_TAUCHEN THEN RETURN wegZwischen(t, 0, 7, 1800.0, 5000.0)
+        IF t < AB_QUALLEN THEN RETURN wegZwischen(t, 8, 16, 420.0, 1300.0)
+        IF t < AB_SCHWARM THEN RETURN wegZwischen(t, 16, 31, 1300.0, 9000.0)
+        IF t < AB_SCHWEBEN THEN RETURN 18000.0
+        IF t < AB_LICHT THEN RETURN wegZwischen(t, 104, 118, 4000.0, 18000.0)
+        IF t < AB_AUS + 4 THEN RETURN 18000.0
+        RETURN wegZwischen(t, 140, 148, 18000.0, 5000.0)
+    END FUNCTION
+
+    FUNCTION trommelGrenze(t AS INTEGER) AS FLOAT
+        IF t >= 11 AND t < AB_QUALLEN THEN RETURN wegZwischen(t, 11, 16, 160.0, 700.0)
+        RETURN 18000.0
+    END FUNCTION
+
+    ' Der Summenregler: die ruhigen Teile sind wirklich leiser -- der Einsatz
+    ' danach trifft, weil vorher Platz war.
+    FUNCTION faderBei(t AS INTEGER) AS FLOAT
+        IF t < AB_TAUCHEN THEN RETURN 0.72
+        IF t < AB_QUALLEN THEN RETURN 0.8
+        IF t < AB_SCHWARM THEN RETURN 0.9
+        IF t < AB_WAL THEN RETURN 0.97
+        IF t < AB_HINAUF THEN RETURN 0.8
+        IF t < AB_STERNE THEN RETURN 0.8 + 0.1 * (t - AB_HINAUF) / 8.0
+        IF t < AB_SCHWEBEN OR (t >= AB_LICHT AND t < AB_AUS) THEN RETURN 1.0
+        IF t < AB_LICHT THEN RETURN 0.92
+        RETURN 0.78
+    END FUNCTION
+
+    FUNCTION nachhallBei(t AS INTEGER) AS FLOAT
+        IF t < AB_QUALLEN OR (t >= AB_WAL AND t < AB_HINAUF) OR t >= AB_AUS THEN RETURN 5.2
+        RETURN 2.9
+    END FUNCTION
+
+    SUB Init()
+        akkord = [ _
+            57, 61, 64, 66,   57, 62, 64, 66,   57, 61, 64, 71,   56, 59, 64, 66, _
+            57, 62, 66, 71,   57, 62, 66, 69,   57, 61, 64, 69,   56, 59, 64, 71, _
+            57, 62, 64, 66,   57, 62, 64, 69,   57, 61, 64, 66,   56, 59, 64, 66, _
+            57, 62, 66, 71,   57, 62, 66, 71,   57, 61, 64, 66,   56, 59, 64, 71, _
+            57, 61, 64, 71]
+        zupfAkkord = [ _
+            57, 61, 64, 66,   57, 64, 66, 69,   57, 61, 64, 71,   56, 59, 64, 66, _
+            57, 59, 66, 71,   57, 62, 64, 66,   57, 61, 64, 66,   56, 59, 64, 71, _
+            57, 64, 66, 69,   57, 59, 64, 69,   57, 61, 64, 66,   56, 59, 64, 66, _
+            57, 59, 66, 71,   57, 62, 66, 71,   57, 61, 64, 66,   56, 59, 64, 71, _
+            57, 61, 64, 71]
+        grund = [30, 38, 33, 28, 35, 38, 37, 28, 38, 33, 30, 28, 35, 38, 30, 28, 33]
+        thema = [ _
+            73, -1, -1, 69, -1, -1, 78, -1,   76, -1, -1, -1, 73, -1, 71, -1, _
+            73, -1, -1, 69, -1, -1, 76, -1,   74, -1, -1, -1, 73, -1, 69, -1, _
+            71, -1, -1, 73, -1, -1, 76, -1,   81, -1, -1, -1, 80, -1, 76, -1, _
+            78, -1, -1, 76, -1, -1, 71, -1,   68, -1, -1, -1, -1, -1, 71, -1, _
+            74, -1, -1, 73, -1, -1, 78, -1,   78, -1, -1, 76, -1, -1, 74, -1, _
+            76, -1, -1, 74, -1, -1, 81, -1,   81, -1, -1, 80, -1, -1, 78, -1, _
+            76, -1, -1, 81, -1, -1, 85, -1,   83, -1, -1, -1, 81, -1, 80, -1, _
+            83, -1, -1, -1, -1, -1, 80, -1,   76, -1, -1, -1, -1, -1, -1, -1]
+        gegen = [ _
+            66, 69, 73, 71,   69, 66, 64, 66,   69, 71, 73, 71,   71, 68, 66, 64, _
+            66, 69, 74, 71,   74, 69, 66, 69,   69, 73, 76, 73,   71, 68, 64, 68]
+        arpMuster = [4, 2, 1, 5, 2, 1, 6, 3, 1, 5, 2, 1, 7, 3, 6, 2]
+        rufTakt = [4, 12, 28, 48, 51, 54, 58, 60, 70, 104, 108, 118, 138, 140, 145]
+        rufSchritt = [8, 0, 0, 4, 8, 2, 0, 8, 8, 4, 0, 4, 0, 8, 0]
+        rufWeg = [4, 1, 2, 1, 2, 3, 4, 2, 3, 1, 2, 3, 4, 1, 2]
+        rufLaut = [0.14, 0.2, 0.13, 0.36, 0.26, 0.3, 0.26, 0.22, 0.34, 0.28, 0.18, 0.3, 0.2, 0.24, 0.1]
+        rufPan = [0.4, -0.3, 0.4, 0.0, 0.45, -0.15, -0.4, 0.3, 0.0, 0.2, -0.4, 0.0, 0.3, -0.2, 0.4]
+        saeure = [0, 0, 12, 0, 7, 0, 12, 19, 0, 0, 7, 0, 12, 0, 19, 12]
+    END SUB
+END CLASS
+
+SUB kickBauen(z AS ARRAY OF FLOAT)
+    ' ein Sinus, der in zwei Stufen faellt: erst der Schlag, dann der Bauch,
+    ' der auf fis (46 Hz) liegen bleibt -- derselbe Ton wie der Grundton
+    DIM p AS FLOAT
+    DIM i AS INTEGER
+    DIM x AS INTEGER : x = 4711
+    FOR i = 0 TO KICK_N - 1
+        DIM t AS FLOAT : t = i / 44100.0
+        DIM f AS FLOAT : f = 46.2 + 290.0 * EXP(-t / 0.0075) + 75.0 * EXP(-t / 0.038)
+        p = p + f / RATE
+        DIM e AS FLOAT : e = 1.0
+        IF t > 0.07 THEN e = EXP(-(t - 0.07) / 0.085)
+        x = (x * 1103515245 + 12345) BAND 2147483647
+        DIM k AS FLOAT : k = ((x SHR 7) / 8388608.0 - 1.0) * EXP(-t / 0.0018) * 0.5
+        DIM y AS FLOAT : y = (SIN(p * 6.283185307) * e * 1.7 + k) * MIN(1.0, i / 20.0)
+        y = CLAMP(y, -3.0, 3.0)
+        z[i] = y * (27.0 + y * y) / (27.0 + 9.0 * y * y) * MIN(1.0, (KICK_N - i) / 1500.0)
+    NEXT
+END SUB
+
+' --- Die Instrumente ------------------------------------------------------------
+CLASS Spieler EXTENDS Studio
+    DIM noten AS Partitur
+    ' --- Schlagzeug ------------------------------------------------------------------------
+    DIM kickL AS ARRAY OF FLOAT
+
+    SUB kick(ab AS INTEGER, laut AS FLOAT)
+        mischen(drL, drR, kickL, kickL, KICK_N, ab, laut, 0.0, 0.0, pumpe)
+    END SUB
+
+    ' Becken aus Rauschen und sechs Teiltoenen, die nicht zueinander passen
+    SUB becken(ab AS INTEGER, klingt AS FLOAT, laut AS FLOAT, pan AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = INT(klingt * 6.0 * RATE)
+        leeren(vL, vR, n)
+        rauschen(vL, vR, n, 0.5, keim)
+        teilton(vL, vR, n, 6130.0, 0.14, klingt, 1.1)
+        teilton(vL, vR, n, 7411.0, 0.12, klingt, 2.3)
+        teilton(vL, vR, n, 8903.0, 0.12, klingt, 0.4)
+        teilton(vL, vR, n, 11207.0, 0.1, klingt, 1.9)
+        hochpass(vL, n, 7200.0) : hochpass(vR, n, 7200.0)
+        huelle(vL, vR, n, n, 0.0008, klingt, 0.0, 0.05)
+        insSchlagzeug(n, ab, laut, pan, 0.06)
+    END SUB
+
+    SUB klatschen(ab AS INTEGER, laut AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = 16000
+        leeren(vL, vR, n)
+        rauschen(vL, vR, n, 1.0, keim)
+        bandpass(vL, n, 1500.0, 1250.0, 0.2, 0.9) : bandpass(vR, n, 1620.0, 1300.0, 0.2, 0.9)
+        hochpass(vL, n, 600.0) : hochpass(vR, n, 600.0)
+        ' mehrere Haende: drei kurze Stoesse, dann der Ausklang
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            DIM t AS FLOAT : t = i / 44100.0
+            DIM e AS FLOAT
+            IF t < 0.009 THEN
+                e = EXP(-t / 0.0035)
+            ELSEIF t < 0.019 THEN
+                e = EXP(-(t - 0.009) / 0.0035)
+            ELSE
+                e = 0.75 * EXP(-(t - 0.019) / 0.055) + 0.25 * EXP(-(t - 0.019) / 0.012)
+            END IF
+            vL[i] = vL[i] * e : vR[i] = vR[i] * e
+        NEXT
+        insSchlagzeug(n, ab, laut, 0.0, 0.35)
+    END SUB
+
+    SUB wirbelSchlag(ab AS INTEGER, laut AS FLOAT, hell AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = 9000
+        leeren(vL, vR, n)
+        rauschen(vL, vR, n, 0.7, keim)
+        hochpass(vL, n, 500.0 + 1500.0 * hell) : hochpass(vR, n, 500.0 + 1500.0 * hell)
+        teilton(vL, vR, n, 185.0 + 90.0 * hell, 0.5, 0.04, 0.2)
+        huelle(vL, vR, n, n, 0.001, 0.045, 0.0, 0.05)
+        insSchlagzeug(n, ab, laut, 0.15 * (streu(keim) - 0.5), 0.2)
+    END SUB
+
+    SUB tom(ab AS INTEGER, midi AS FLOAT, laut AS FLOAT, pan AS FLOAT)
+        DIM n AS INTEGER : n = 20000
+        DIM p AS FLOAT
+        DIM f AS FLOAT : f = tonHz(midi)
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            DIM t AS FLOAT : t = i / 44100.0
+            p = p + f * (1.0 + 0.9 * EXP(-t / 0.03)) / RATE
+            vL[i] = SIN(p * 6.2832) * EXP(-t / 0.11)
+            vR[i] = vL[i]
+        NEXT
+        saettigen(vL, n, 1.4) : saettigen(vR, n, 1.4)
+        insSchlagzeug(n, ab, laut, pan, 0.4)
+    END SUB
+
+    ' Einsatz: ein breites Becken, das lange steht, und ein tiefer Schlag darunter
+    SUB einsatz(ab AS INTEGER, laut AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = 4 * RATE
+        leeren(vL, vR, n)
+        rauschen(vL, vR, n, 0.6, keim)
+        teilton(vL, vR, n, 5230.0, 0.1, 1.2, 1.0)
+        teilton(vL, vR, n, 6870.0, 0.1, 1.0, 2.0)
+        hochpass(vL, n, 3800.0) : hochpass(vR, n, 3800.0)
+        huelle(vL, vR, n, n, 0.002, 1.0, 0.0, 0.1)
+        insSchlagzeug(n, ab, laut * 0.3, 0.0, 0.5)
+        n = 2 * RATE
+        DIM p AS FLOAT
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            DIM t AS FLOAT : t = i / 44100.0
+            p = p + (34.0 + 50.0 * EXP(-t / 0.25)) / RATE
+            vL[i] = SIN(p * 6.2832) * EXP(-t / 0.5) * MIN(1.0, i / 60.0)
+            vR[i] = vL[i]
+        NEXT
+        insSchlagzeug(n, ab, laut * 0.35, 0.0, 0.5)
+    END SUB
+
+    ' Rauschen, das ueber `takte` Takte anschwillt und sich oeffnet (steigt) oder
+    ' umgekehrt zusammenfaellt; `hz1` nach `hz2`.
+    SUB schwall(ab AS INTEGER, n AS INTEGER, hz1 AS FLOAT, hz2 AS FLOAT, guete AS FLOAT, steigt AS BOOLEAN, laut AS FLOAT, hall AS FLOAT, keim AS INTEGER)
+        leeren(vL, vR, n)
+        rauschen(vL, vR, n, 1.0, keim)
+        bandpass(vL, n, hz1, hz2, n / 44100.0, guete) : bandpass(vR, n, hz1 * 1.06, hz2 * 1.06, n / 44100.0, guete)
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            DIM w AS FLOAT : w = i / n
+            DIM e AS FLOAT
+            IF steigt THEN
+                e = w * w * MIN(1.0, (n - i) / 900.0)
+            ELSE
+                e = (1.0 - w) ^ 2 * MIN(1.0, i / 400.0)
+            END IF
+            vL[i] = vL[i] * e : vR[i] = vR[i] * e
+        NEXT
+        insMusik(n, ab, laut, 0.0, hall, 0.0, 0.0)
+    END SUB
+
+    ' Ein Ton, der zwei Oktaven hinaufzieht, vor dem grossen Einsatz
+    SUB zug(ab AS INTEGER, n AS INTEGER, midi AS FLOAT, laut AS FLOAT)
+        leeren(vL, vR, n)
+        DIM v AS INTEGER
+        FOR v = 0 TO 4
+            DIM p AS FLOAT : p = streu(v + 90)
+            DIM f AS FLOAT : f = tonHz(midi + (v - 2) * 0.11)
+            DIM i AS INTEGER
+            FOR i = 0 TO n - 1
+                DIM w AS FLOAT : w = i / n
+                p = p + f * 2.0 ^ (2.0 * w * w) / RATE
+                IF p >= 1.0 THEN p = p - 1.0
+                DIM y AS FLOAT : y = (2.0 * p - 1.0) * w * w * 0.4 * MIN(1.0, (n - i) / 900.0)
+                vL[i] = vL[i] + y * (1.0 - v * 0.25)
+                vR[i] = vR[i] + y * v * 0.25
+            NEXT
+        NEXT
+        tiefpass(vL, n, 700.0, 3.0, n / 44100.0, 1.0, 1.0, 1.2) : tiefpass(vR, n, 700.0, 3.0, n / 44100.0, 1.0, 1.0, 1.2)
+        insMusik(n, ab, laut, 0.0, 0.5, 0.2, 0.0)
+    END SUB
+
+    ' --- Bass ------------------------------------------------------------------------------------
+    ' Der Boden: ein reiner Sinus auf dem Grundton, darueber zwei Saegen durch
+    ' ein Filter, das auf jeder Note kurz aufspringt. `offen` 0..1 oeffnet es.
+    SUB bass(ab AS INTEGER, midi AS INTEGER, lang AS FLOAT, laut AS FLOAT, offen AS FLOAT)
+        DIM n0 AS INTEGER : n0 = INT(SCHRITT * lang)
+        DIM n AS INTEGER : n = n0 + 2600
+        leeren(vL, vR, n)
+        saegen(vL, vR, n, tonHz(midi + 12), 2, 5.0, 0.0, 0.42, 0.0, 0.0, 5)
+        saegen(vL, vR, n, tonHz(midi), 1, 0.0, 0.0, 0.3, 0.0, 0.0, 9)
+        tiefpass(vL, n, 130.0 + 260.0 * offen, 2.6 + offen, 0.0015, 0.055, 0.12, 1.9)
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            vR[i] = vL[i]
+        NEXT
+        ' was unter 37 Hz laege, spielt der Sinus eine Oktave hoeher mit
+        teilton(vL, vR, n, tonHz(midi), 0.62, 0.5, 0.0)
+        IF midi < 30 THEN teilton(vL, vR, n, tonHz(midi + 12), 0.3, 0.4, 0.0)
+        saettigen(vL, n, 1.35) : saettigen(vR, n, 1.35)
+        huelle(vL, vR, n, n0, 0.0025, 0.2, 0.65, 0.011)
+        insMusik(n, ab, laut, 0.0, 0.0, 0.0, 0.0)
+    END SUB
+
+    ' Die Breite ueber dem Bass: fuenf Saegen, zwei Takte lang, stark gepumpt
+    SUB knurren(ab AS INTEGER, midi AS INTEGER, takte AS INTEGER, laut AS FLOAT, hz AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = takte * TAKT_N
+        leeren(vL, vR, n)
+        saegen(vL, vR, n, tonHz(midi + 12), 5, 13.0, 1.0, 0.8, 0.0, 0.0, keim)
+        tiefpass(vL, n, hz, 0.7, 1.8, 2.0, 0.5, 1.3) : tiefpass(vR, n, hz * 1.07, 0.7, 2.1, 2.0, 0.5, 1.3)
+        hochpass(vL, n, 150.0) : hochpass(vR, n, 150.0)
+        huelle(vL, vR, n, n - 900, 0.02, 3.0, 0.9, 0.006)
+        insMusik(n, ab, laut, 0.0, 0.08, 0.0, 0.85)
+    END SUB
+
+    SUB saeureTon(ab AS INTEGER, midi AS INTEGER, gleit AS FLOAT, betont AS BOOLEAN, offen AS FLOAT, laut AS FLOAT)
+        DIM n0 AS INTEGER : n0 = INT(SCHRITT * IIF(betont, 1.0, 0.72))
+        DIM n AS INTEGER : n = n0 + 2200
+        leeren(vL, vR, n)
+        saegen(vL, vR, n, tonHz(midi), 1, 0.0, 0.0, 0.8, gleit, 0.0, 3)
+        tiefpass(vL, n, 170.0 * 2.0 ^ (offen * 2.6), IIF(betont, 2.6, 1.8), 0.002, 0.06, 0.08, 4.8)
+        saettigen(vL, n, 1.5)
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            vR[i] = vL[i]
+        NEXT
+        hochpass(vL, n, 170.0) : hochpass(vR, n, 170.0)
+        huelle(vL, vR, n, n0, 0.002, 0.15, 0.6, 0.012)
+        insMusik(n, ab, laut, 0.0, 0.12, 0.45, 0.35)
+    END SUB
+
+    ' --- Flaechen, Chor, Melodie --------------------------------------------------------------------
+    SUB flaeche(ab AS INTEGER, nr AS INTEGER, takte AS INTEGER, laut AS FLOAT, hz AS FLOAT, pump AS FLOAT, hall AS FLOAT)
+        DIM n0 AS INTEGER : n0 = takte * TAKT_N - 6000
+        DIM n AS INTEGER : n = n0 + 3 * RATE
+        leeren(vL, vR, n)
+        DIM k AS INTEGER
+        FOR k = 0 TO 3
+            saegen(vL, vR, n, tonHz(noten.akkTon(nr, k)), 7, 14.0, 1.0, 0.34, 0.0, 0.0, nr * 4 + k)
+        NEXT
+        ' die obere Oktave nur gehaucht
+        saegen(vL, vR, n, tonHz(noten.akkTon(nr, 2) + 12), 5, 12.0, 1.0, 0.13, 0.0, 0.1, nr + 40)
+        tiefpass(vL, n, hz, 0.9, 1.9, 2.4, 0.4, 0.8) : tiefpass(vR, n, hz * 1.05, 0.9, 2.2, 2.4, 0.4, 0.8)
+        hochpass(vL, n, 190.0) : hochpass(vR, n, 190.0)
+        huelle(vL, vR, n, n0, 0.6, 3.0, 0.85, 0.35)
+        insMusik(n, ab, laut, 0.0, hall, 0.0, pump)
+    END SUB
+
+    SUB chor(ab AS INTEGER, nr AS INTEGER, takte AS INTEGER, laut AS FLOAT, vonAuf AS FLOAT, bisAuf AS FLOAT, pump AS FLOAT)
+        DIM n0 AS INTEGER : n0 = takte * TAKT_N - 9000
+        DIM n AS INTEGER : n = n0 + 3 * RATE
+        leeren(vL, vR, n)
+        DIM k AS INTEGER
+        FOR k = 0 TO 3
+            saegen(vL, vR, n, tonHz(noten.akkTon(nr, k)), 5, 10.0, 1.0, 0.5, 0.0, 0.11, nr * 8 + k + 100)
+        NEXT
+        saegen(vL, vR, n, tonHz(noten.akkTon(nr, 0) - 12), 3, 7.0, 0.6, 0.35, 0.0, 0.08, nr + 180)
+        formanten(vL, n, vonAuf, bisAuf) : formanten(vR, n, vonAuf, bisAuf)
+        hochpass(vL, n, 210.0) : hochpass(vR, n, 210.0)
+        huelle(vL, vR, n, n0, 0.5, 3.0, 0.9, 0.35)
+        insMusik(n, ab, laut * 2.4, 0.0, 0.9, 0.1, pump)
+    END SUB
+
+    ' Das Arpeggio: drei Saegen, das Filter schnappt auf und faellt zu
+    SUB zupfen(ab AS INTEGER, midi AS INTEGER, laut AS FLOAT, hz AS FLOAT, pan AS FLOAT, pump AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = 17000
+        leeren(vL, vR, n)
+        saegen(vL, vR, n, tonHz(midi), 3, 8.0, 0.9, 0.7, 0.0, 0.0, keim)
+        tiefpass(vL, n, hz, 2.7, 0.001, 0.075, 0.0, 2.4) : tiefpass(vR, n, hz, 2.7, 0.001, 0.08, 0.0, 2.4)
+        hochpass(vL, n, 240.0) : hochpass(vR, n, 240.0)
+        huelle(vL, vR, n, n, 0.0012, 0.13, 0.0, 0.05)
+        insMusik(n, ab, laut, pan, 0.3, 0.55, pump)
+    END SUB
+
+    ' Der Supersaw: neun Saegen, darueber fuenf eine Oktave hoeher, darunter
+    ' zwei eine Oktave tiefer. Jeder Ton gleitet kurz aus dem vorigen herein.
+    SUB singen(ab AS INTEGER, midi AS INTEGER, vorher AS INTEGER, achtel AS INTEGER, laut AS FLOAT, hz AS FLOAT, oben AS FLOAT, pump AS FLOAT)
+        DIM n0 AS INTEGER : n0 = achtel * 2 * SCHRITT - 700
+        DIM n AS INTEGER : n = n0 + 22000
+        leeren(vL, vR, n)
+        DIM gleit AS FLOAT : gleit = 0.0
+        IF vorher > 0 THEN gleit = CLAMP(vorher - midi, -5, 5) * 0.3
+        saegen(vL, vR, n, tonHz(midi), 9, 17.0, 1.0, 1.0, gleit, 0.08, midi)
+        saegen(vL, vR, n, tonHz(midi + 12), 5, 13.0, 1.0, 0.38 + oben, gleit, 0.08, midi + 50)
+        saegen(vL, vR, n, tonHz(midi - 12), 2, 6.0, 0.5, 0.3, gleit, 0.0, midi + 70)
+        tiefpass(vL, n, hz, 0.8, 0.004, 0.35, 0.35, 0.9) : tiefpass(vR, n, hz, 0.8, 0.004, 0.35, 0.35, 0.9)
+        hochpass(vL, n, 230.0) : hochpass(vR, n, 230.0)
+        huelle(vL, vR, n, n0, 0.005, 0.6, 0.78, 0.1)
+        insMusik(n, ab, laut, 0.0, 0.42, 0.36, pump)
+    END SUB
+
+    ' Streicher fuer die Gegenstimme
+    SUB streichen(ab AS INTEGER, midi AS INTEGER, laut AS FLOAT, pump AS FLOAT)
+        DIM n0 AS INTEGER : n0 = 8 * SCHRITT - 1500
+        DIM n AS INTEGER : n = n0 + 24000
+        leeren(vL, vR, n)
+        saegen(vL, vR, n, tonHz(midi), 7, 11.0, 1.0, 0.8, 0.0, 0.11, midi + 300)
+        tiefpass(vL, n, 1700.0, 0.6, 0.25, 1.0, 0.6, 0.8) : tiefpass(vR, n, 1800.0, 0.6, 0.25, 1.0, 0.6, 0.8)
+        hochpass(vL, n, 220.0) : hochpass(vR, n, 220.0)
+        huelle(vL, vR, n, n0, 0.11, 1.5, 0.9, 0.16)
+        insMusik(n, ab, laut, 0.0, 0.6, 0.1, pump)
+    END SUB
+
+    ' Klavier: Teiltoene, leicht gespreizt wie bei einer echten Saite (die hohen
+    ' liegen etwas zu hoch und verklingen schneller), zwei Saiten je Ton, und ein
+    ' weicher Filzhammer. Links die tiefen, rechts die hohen Toene.
+    SUB klavier(ab AS INTEGER, midi AS INTEGER, laut AS FLOAT, hall AS FLOAT, echo AS FLOAT)
+        DIM n AS INTEGER : n = INT(3.4 * RATE)
+        leeren(vL, vR, n)
+        DIM f AS FLOAT : f = tonHz(midi)
+        DIM lang AS FLOAT : lang = 2.1 * 2.0 ^ ((60 - midi) / 18.0)
+        DIM k AS INTEGER
+        FOR k = 1 TO 13
+            DIM fk AS FLOAT : fk = f * k * SQR(1.0 + 0.00042 * k * k)
+            IF fk > 9000.0 THEN EXIT FOR
+            ' der Hammer trifft bei einem Achtel der Saite: der achte Teilton fehlt fast
+            DIM a AS FLOAT : a = ABS(SIN(3.14159 * k * 0.122)) / k ^ 1.05 * EXP(-fk / (1500.0 + 2300.0 * laut))
+            DIM kl AS FLOAT : kl = lang / (1.0 + 0.28 * k)
+            teilton(vL, vR, n, fk, a, kl, 0.22 * k)
+            teilton(vL, vR, n, fk * 1.0005, a * 0.6, kl * 1.7, -0.5 - 0.3 * k)
+        NEXT
+        ' der Filz
+        DIM x AS INTEGER : x = midi * 991
+        DIM t AS FLOAT
+        DIM i AS INTEGER
+        FOR i = 0 TO 2500
+            x = (x * 1103515245 + 12345) BAND 2147483647
+            t = t + 0.06 * (((x SHR 7) / 8388608.0 - 1.0) - t)
+            DIM h AS FLOAT : h = t * 0.5 * EXP(-i / 420.0)
+            vL[i] = vL[i] + h : vR[i] = vR[i] + h
+        NEXT
+        huelle(vL, vR, n, n - 8000, 0.0022, 40.0, 0.9, 0.06)
+        insMusik(n, ab, laut, CLAMP((midi - 66) / 40.0, -0.4, 0.4), hall, echo, 0.0)
+    END SUB
+
+    ' Glas: eine Spieluhr -- reine Teiltoene, nur der Anschlag klirrt. (Die
+    ' Teiltoene einer echten Glocke liegen neben der Tonart.)
+    SUB glas(ab AS INTEGER, midi AS INTEGER, laut AS FLOAT, pan AS FLOAT, pump AS FLOAT)
+        DIM n AS INTEGER : n = 3 * RATE
+        leeren(vL, vR, n)
+        DIM f AS FLOAT : f = tonHz(midi)
+        teilton(vL, vR, n, f, 0.6, 0.75, 0.5)
+        teilton(vL, vR, n, f * 1.0012, 0.3, 0.9, 1.9)
+        teilton(vL, vR, n, f * 2.0, 0.24, 0.6, 1.4)
+        teilton(vL, vR, n, f * 3.0, 0.1, 0.35, 2.4)
+        teilton(vL, vR, n, f * 4.0, 0.07, 0.2, 0.9)
+        teilton(vL, vR, n, f * 8.93, 0.03, 0.012, 1.8)
+        huelle(vL, vR, n, n - 6000, 0.001, 30.0, 0.9, 0.05)
+        insMusik(n, ab, laut, pan, 0.75, 0.6, pump)
+    END SUB
+
+    ' --- Der Wal ------------------------------------------------------------------------------------
+    ' Ein Ruf ist ein Weg durch Tonhoehen (Paare aus Sekunde und Halbton), weich
+    ' verbunden. Die Stimme hat wenige, kraeftige Obertoene und ein langsames
+    ' Zittern; das meiste hoert man aus dem Hall -- er ist weit weg. Die Toene
+    ' liegen in fis-Moll: der Wal singt mit.
+    DIM ruf1 AS ARRAY OF FLOAT
+    DIM ruf2 AS ARRAY OF FLOAT
+    DIM ruf3 AS ARRAY OF FLOAT
+    DIM ruf4 AS ARRAY OF FLOAT
+
+    SUB wal(ab AS INTEGER, weg AS ARRAY OF FLOAT, laut AS FLOAT, pan AS FLOAT)
+        DIM m AS INTEGER : m = LEN(weg) \ 2
+        DIM dauer AS FLOAT : dauer = weg[(m - 1) * 2]
+        DIM n AS INTEGER : n = INT(dauer * RATE)
+        DIM p AS FLOAT
+        DIM q AS INTEGER
+        DIM i AS INTEGER : i = 0
+        WHILE i < n
+            DIM t AS FLOAT : t = i / 44100.0
+            WHILE q < m - 2 AND t >= weg[(q + 1) * 2]
+                q = q + 1
+            WEND
+            DIM w AS FLOAT : w = CLAMP((t - weg[q * 2]) / (weg[q * 2 + 2] - weg[q * 2]), 0.0, 1.0)
+            w = w * w * (3.0 - 2.0 * w)
+            DIM hoch AS FLOAT : hoch = weg[q * 2 + 1] + (weg[q * 2 + 3] - weg[q * 2 + 1]) * w
+            DIM f AS FLOAT : f = tonHz(hoch + 0.12 * SIN(t * 29.0)) / RATE
+            ' an- und abschwellen, ein Zittern in der Lautstaerke
+            DIM e AS FLOAT : e = MIN(1.0, t / 0.35) * MIN(1.0, (dauer - t) / 0.9)
+            e = e * (0.82 + 0.18 * SIN(t * 21.0 + SIN(t * 3.0) * 2.0))
+            DIM bis AS INTEGER : bis = MIN(i + 64, n)
+            DIM j AS INTEGER
+            FOR j = i TO bis - 1
+                p = p + f
+                DIM x AS FLOAT : x = p * 6.283185307
+                DIM y AS FLOAT : y = SIN(x) + 0.42 * SIN(2.0 * x + 0.6) + 0.2 * SIN(3.0 * x) + 0.1 * SIN(4.0 * x + 1.0) + 0.06 * SIN(6.0 * x)
+                vL[j] = y * e * 0.5
+                vR[j] = vL[j]
+            NEXT
+            i = bis
+        WEND
+        insMusik(n, ab, laut, pan, 1.5, 0.5, 0.0)
+    END SUB
+
+    ' --- Wasser ------------------------------------------------------------------------------------------
+    ' Eine Welle laeuft heran und zieht sich zurueck
+    SUB welle(ab AS INTEGER, laut AS FLOAT, pan AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = 7 * RATE
+        leeren(vL, vR, n)
+        rauschen(vL, vR, n, 0.8, keim)
+        tiefpass(vL, n, 420.0, 3.2, 2.6, 1.6, 0.0, 0.7) : tiefpass(vR, n, 450.0, 3.2, 2.8, 1.6, 0.0, 0.7)
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            DIM t AS FLOAT : t = i / 44100.0
+            DIM e AS FLOAT
+            IF t < 2.6 THEN
+                e = (t / 2.6) ^ 2
+            ELSE
+                e = EXP(-(t - 2.6) / 1.5) * MIN(1.0, (7.0 - t) / 1.0)
+            END IF
+            vL[i] = vL[i] * e : vR[i] = vR[i] * e
+        NEXT
+        insSchlagzeug(n, ab, laut, pan, 0.2)
+    END SUB
+
+    SUB blase(ab AS INTEGER, hz AS FLOAT, laut AS FLOAT, pan AS FLOAT)
+        DIM n AS INTEGER : n = 5000
+        DIM p AS FLOAT
+        DIM i AS INTEGER
+        FOR i = 0 TO n - 1
+            DIM t AS FLOAT : t = i / 44100.0
+            p = p + hz * (1.0 + 7.0 * t) / RATE
+            vL[i] = SIN(p * 6.2832) * EXP(-t / 0.024) * MIN(1.0, i / 60.0) * MIN(1.0, (n - i) / 300.0)
+            vR[i] = vL[i]
+        NEXT
+        mischen(drL, drR, vL, vR, n, ab, laut, pan, 0.0, pumpe)
+        mischen(haL, haR, vL, vR, n, ab, laut * 0.7, pan, 0.0, pumpe)
+    END SUB
+
+    SUB blasen(ab AS INTEGER, anzahl AS INTEGER, dauer AS INTEGER, laut AS FLOAT, keim AS INTEGER)
+        DIM k AS INTEGER
+        FOR k = 0 TO anzahl - 1
+            ' am Anfang dicht, dann immer seltener
+            DIM wann AS FLOAT : wann = streu(keim + k * 5) ^ 2
+            blase(ab + INT(wann * dauer), 260.0 + 900.0 * streu(keim + k * 5 + 1), laut * (0.4 + 0.6 * streu(keim + k * 5 + 2)), 1.4 * (streu(keim + k * 5 + 3) - 0.5))
+        NEXT
+    END SUB
+
+    ' Eintauchen und Durchbrechen: ein Schlag aus Wasser
+    SUB platsch(ab AS INTEGER, laut AS FLOAT, keim AS INTEGER)
+        DIM n AS INTEGER : n = INT(2.5 * RATE)
+        leeren(vL, vR, n)
+        rauschen(vL, vR, n, 1.0, keim)
+        tiefpass(vL, n, 300.0, 4.6, 0.004, 0.45, 0.0, 0.7) : tiefpass(vR, n, 320.0, 4.6, 0.004, 0.5, 0.0, 0.7)
+        huelle(vL, vR, n, n, 0.004, 0.55, 0.0, 0.1)
+        mischen(drL, drR, vL, vR, n, ab, laut, 0.0, 0.0, pumpe)
+        mischen(haL, haR, vL, vR, n, ab, laut * 0.5, 0.0, 0.0, pumpe)
+    END SUB
+
+    ' --- Die Partitur: ein Takt -------------------------------------------------------------------------------
+    ' `ab` ist der Anfang des Takts im Fenster.
+    SUB taktSchreiben(t AS INTEGER, ab AS INTEGER)
+        DIM nr AS INTEGER : nr = noten.akkordNr(t)
+        DIM g AS INTEGER : g = noten.grund[nr]
+        DIM s AS INTEGER
+        DIM k AS INTEGER
+        DIM zwei AS BOOLEAN : zwei = (t MOD 2 = 0)
+        DIM groove AS BOOLEAN : groove = (t >= AB_QUALLEN AND t < AB_WAL) OR (t >= AB_STERNE AND t < AB_AUS)
+
+        ' --- Bassdrum und Schlagzeug ---
+        FOR k = 0 TO 3
+            IF noten.kickAn(t, k) THEN kick(ab + k * SCHLAG_N, 0.62)
+        NEXT
+        IF groove THEN
+            DIM voll AS BOOLEAN : voll = (t >= AB_SCHWARM AND t < AB_WAL) OR (t >= AB_STERNE AND t < AB_SCHWEBEN) OR t >= AB_LICHT
+            FOR s = 0 TO 15
+                DIM wo AS INTEGER : wo = ab + s * SCHRITT
+                DIM viertel AS INTEGER : viertel = s MOD 4
+                DIM still AS BOOLEAN : still = NOT noten.kickAn(t, s \ 4) AND NOT (t >= AB_SCHWEBEN AND t < AB_SCHWEBEN + 4)
+                ' offenes Becken zwischen den Schlaegen
+                IF viertel = 2 AND t >= 20 AND NOT still THEN becken(wo, 0.075, IIF(voll, 0.4, 0.28), 0.12, t * 16 + s)
+                ' geschlossenes auf den Sechzehnteln, jede ein wenig anders
+                IF viertel <> 2 AND (t >= 24 AND NOT still) THEN
+                    becken(wo + INT(streu(t * 16 + s) * 90.0), 0.016 + 0.01 * streu(s + t), IIF(viertel = 0, 0.13, 0.21) * (0.8 + 0.4 * streu(t * 5 + s)), IIF(s MOD 2 = 0, -0.3, 0.35), t * 16 + s + 5000)
+                END IF
+                IF (s = 4 OR s = 12) AND t >= 24 AND NOT still THEN klatschen(wo, IIF(voll, 0.62, 0.45), t * 16 + s)
+                ' Reibebecken auf allen Achteln in den grossen Teilen
+                IF s MOD 2 = 0 AND ((t >= 88 AND t < AB_SCHWEBEN) OR (t >= AB_LICHT + 8 AND t < AB_AUS)) AND NOT still THEN becken(wo, 0.16, 0.11, -0.25, t * 16 + s + 9000)
+            NEXT
+            ' Fuellung am Ende jeder Achttaktgruppe
+            IF t MOD 8 = 7 AND t >= 23 AND t <> AB_AUS - 1 THEN
+                FOR s = 10 TO 15
+                    IF s <> 11 THEN wirbelSchlag(ab + s * SCHRITT, 0.16 + 0.035 * (s - 10), (s - 10) / 6.0, t * 16 + s)
+                NEXT
+                ' auf Toenen des Akkords gestimmt
+                tom(ab + 12 * SCHRITT, g + IIF(g < 34, 19, 12), 0.34, -0.35)
+                tom(ab + 14 * SCHRITT, g + IIF(g < 34, 12, 7 + IIF(g = 37, 1, 0)), 0.36, 0.1)
+                tom(ab + 15 * SCHRITT, g + IIF(g < 34, 12, 0), 0.36, 0.35)
+            END IF
+        END IF
+
+        ' --- Bass ---
+        IF t >= AB_QUALLEN AND t < AB_AUS AND NOT (t >= AB_WAL AND t < AB_STERNE) THEN
+            DIM offen AS FLOAT
+            IF t < AB_SCHWARM THEN
+                offen = (t - AB_QUALLEN) / 20.0
+            ELSEIF t < AB_WAL THEN
+                offen = 0.75
+            ELSEIF t < AB_SCHWEBEN THEN
+                offen = 0.85
+            ELSEIF t < AB_LICHT THEN
+                offen = 0.35 + (t - AB_SCHWEBEN) / 30.0
+            ELSE
+                offen = 0.8
+            END IF
+            FOR s = 0 TO 15
+                DIM bv AS INTEGER : bv = s MOD 4
+                DIM bStill AS BOOLEAN : bStill = NOT noten.kickAn(t, s \ 4) AND t <> AB_SCHWEBEN AND NOT (t > AB_SCHWEBEN AND t < AB_SCHWEBEN + 4)
+                IF bStill THEN CONTINUE
+                IF t < 24 THEN
+                    ' erst nur der Gegenschlag, lang und rund
+                    IF bv = 2 THEN bass(ab + s * SCHRITT, g, 1.7, 0.6, offen)
+                ELSEIF bv > 0 THEN
+                    ' dann rollend: drei Noten zwischen den Schlaegen, die letzte treibt
+                    bass(ab + s * SCHRITT, g, 0.86, IIF(bv = 1, 0.42, IIF(bv = 2, 0.54, 0.6)), offen + IIF(bv = 3, 0.12, 0.0))
+                END IF
+            NEXT
+        END IF
+        IF zwei AND ((t >= AB_SCHWARM AND t < AB_WAL) OR (t >= AB_STERNE AND t < AB_AUS)) THEN
+            knurren(ab, g, IIF(t = 102 OR t = 46, 1, 2), IIF(t >= AB_SCHWEBEN AND t < AB_LICHT, 0.1, 0.16), IIF(t < AB_WAL, 600.0, 850.0), nr + 20)
+        END IF
+
+        ' tiefer Grundton, wo keine Bassdrum spielt
+        IF zwei AND (t < AB_TAUCHEN + 4 OR (t >= AB_WAL AND t < AB_HINAUF + 6) OR t >= AB_AUS) AND t <= AB_AUS + 8 THEN
+            DIM tn AS INTEGER : tn = IIF(t = AB_AUS + 8, 5, 2) * TAKT_N
+            leeren(vL, vR, tn)
+            teilton(vL, vR, tn, tonHz(g), 0.5, 30.0, 0.0)
+            teilton(vL, vR, tn, tonHz(g + 12), 0.3, 30.0, 0.3)
+            teilton(vL, vR, tn, tonHz(g + IIF(g = 37, 20, 19)), 0.05, 30.0, 1.0)
+            huelle(vL, vR, tn, tn - 40000, 0.5, 4.0, 0.85, 0.25)
+            insMusik(tn, ab, IIF(t < AB_TAUCHEN, 0.28, 0.4), 0.0, 0.0, 0.0, 0.0)
+        END IF
+
+        ' --- Flaechen ---
+        IF zwei AND t < AB_AUS + 8 THEN
+            DIM fl AS FLOAT : fl = 0.26
+            DIM fz AS FLOAT : fz = 1500.0
+            DIM fp AS FLOAT : fp = 0.0
+            IF t < AB_QUALLEN THEN
+                fl = 0.24 : fz = 1100.0
+            ELSEIF t < AB_WAL THEN
+                fp = 0.75 : fl = 0.24 : fz = IIF(t < AB_SCHWARM, 1500.0, 2600.0)
+            ELSEIF t < AB_HINAUF THEN
+                fl = 0.2 : fz = 1250.0 + (t - AB_WAL) * 70.0
+            ELSEIF t < AB_STERNE THEN
+                fl = 0.22 : fz = 2400.0 + (t - AB_HINAUF) * 700.0
+            ELSEIF t < AB_SCHWEBEN THEN
+                fp = 0.8 : fl = 0.27 : fz = 4200.0
+            ELSEIF t < AB_LICHT THEN
+                fp = 0.7 : fl = 0.22 : fz = 1800.0
+            ELSEIF t < AB_AUS THEN
+                fp = 0.75 : fl = 0.28 : fz = 4600.0
+            ELSE
+                fl = 0.22 : fz = 1500.0
+            END IF
+            flaeche(ab, nr, 2, fl, fz, fp, 0.55)
+        END IF
+        IF t = AB_AUS + 8 THEN flaeche(ab, 16, 4, 0.32, 1500.0, 0.0, 0.7)
+
+        ' --- Chor ---
+        IF zwei THEN
+            IF t >= AB_WAL + 8 AND t < AB_HINAUF THEN chor(ab, nr, 2, 0.14, 0.0, 0.6, 0.0)
+            IF t >= AB_HINAUF AND t < AB_STERNE THEN chor(ab, nr, 2, 0.17, 0.4, 1.0, 0.0)
+            IF t >= 88 AND t < AB_SCHWEBEN THEN chor(ab, nr, 2, 0.25, 0.5, 1.0, 0.6)
+            IF t >= AB_SCHWEBEN + 8 AND t < AB_LICHT THEN chor(ab, nr, 2, 0.17, 0.0, 0.5, 0.6)
+            IF t >= AB_LICHT + 8 AND t < AB_AUS THEN chor(ab, nr, 2, 0.25, 0.6, 1.0, 0.6)
+            IF t >= AB_AUS AND t < AB_AUS + 8 THEN chor(ab, nr, 2, 0.13, 0.3, 0.0, 0.0)
+        END IF
+        IF t = AB_AUS + 8 THEN chor(ab, 16, 4, 0.14, 0.2, 0.9, 0.0)
+
+        ' --- Arpeggio ---
+        DIM arp AS FLOAT
+        DIM ahz AS FLOAT
+        IF t >= 10 AND t < AB_WAL - 1 THEN
+            arp = IIF(t < AB_QUALLEN, 0.3, IIF(t < AB_SCHWARM, 0.26, 0.27)) : ahz = noten.wegZwischen(t, 10, 40, 260.0, 1700.0)
+        ELSEIF t >= AB_HINAUF AND t < AB_STERNE THEN
+            arp = 0.1 + 0.1 * (t - AB_HINAUF) / 8.0 : ahz = noten.wegZwischen(t, 64, 72, 220.0, 1700.0)
+        ELSEIF t >= AB_STERNE AND t < AB_SCHWEBEN THEN
+            arp = 0.15 : ahz = 1300.0
+        ELSEIF t >= AB_SCHWEBEN AND t < AB_LICHT THEN
+            arp = 0.22 : ahz = noten.wegZwischen(t, 104, 118, 350.0, 1300.0)
+        ELSEIF t >= AB_LICHT AND t < AB_AUS + 2 THEN
+            arp = IIF(t < AB_AUS, 0.17, 0.1) : ahz = IIF(t < AB_AUS, 1300.0, 600.0)
+        END IF
+        IF arp > 0.0 THEN
+            FOR s = 0 TO 15
+                DIM am AS INTEGER : am = noten.arpMuster[s]
+                DIM betont AS FLOAT : betont = IIF(am >= 4, 1.0, 0.62)
+                zupfen(ab + s * SCHRITT, noten.zupfTon(nr, am), arp * betont, ahz * IIF(am >= 4, 1.2, 0.9), IIF(s MOD 2 = 0, -0.35, 0.35), IIF(groove, 0.45, 0.0), s + t * 16)
+            NEXT
+        END IF
+
+        ' --- Saeure ---
+        IF (t >= 40 AND t < AB_WAL - 1) OR (t >= AB_SCHWEBEN AND t < AB_LICHT - 2) OR (t >= 96 AND t < AB_SCHWEBEN - 1) THEN
+            DIM ac AS FLOAT
+            DIM al AS FLOAT : al = 0.1
+            IF t < AB_WAL THEN
+                ac = (t - 40) / 12.0
+            ELSEIF t < AB_SCHWEBEN THEN
+                ac = 0.5 : al = 0.07
+            ELSE
+                ac = 0.15 + 0.85 * (t - AB_SCHWEBEN) / 14.0 : al = 0.15
+            END IF
+            DIM basisTon AS INTEGER : basisTon = IIF(g < 34, g + 12, g)
+            FOR s = 0 TO 15
+                DIM sn AS INTEGER : sn = noten.saeure[s]
+                ' ueber A/Cis statt der Quinte (gis) die Sexte: das a des Akkords
+                IF g = 37 AND sn MOD 12 = 7 THEN sn = sn + 1
+                DIM vor AS INTEGER : vor = noten.saeure[(s + 15) MOD 16]
+                DIM rutscht AS BOOLEAN : rutscht = (s = 3 OR s = 7 OR s = 13)
+                saeureTon(ab + s * SCHRITT, basisTon + sn + 12, IIF(rutscht, CLAMP(vor - sn, -12, 12), 0), s MOD 3 = 2, ac + 0.12 * SIN(t * 0.8 + s * 0.4), al)
+            NEXT
+        END IF
+
+        ' --- Das Thema ---
+        DIM tt AS INTEGER : tt = noten.themaTakt(t)
+        IF tt >= 0 THEN
+            FOR s = 0 TO 7
+                DIM ton AS INTEGER : ton = noten.thema[tt * 8 + s]
+                IF ton <= 0 THEN CONTINUE
+                DIM zweit AS INTEGER : zweit = noten.zweiteStimme(nr, ton)
+                DIM achtel AS INTEGER : achtel = noten.themaLang(tt * 8 + s)
+                DIM hier AS INTEGER : hier = ab + s * 2 * SCHRITT
+                DIM davor AS INTEGER : davor = 0
+                FOR k = 1 TO 8
+                    IF tt * 8 + s - k >= 0 THEN
+                        IF noten.thema[tt * 8 + s - k] > 0 THEN
+                            davor = noten.thema[tt * 8 + s - k]
+                            EXIT FOR
+                        END IF
+                    END IF
+                NEXT
+                IF t < AB_WAL THEN
+                    ' erster Hoehepunkt: Glas und gezupfter Ton, noch nicht die grosse Stimme
+                    zupfen(hier, ton, 0.4, 2000.0, 0.0, 0.2, 777)
+                    zupfen(hier, ton + 12, 0.18, 2000.0, 0.2, 0.2, 778)
+                    glas(hier, ton + 12, 0.16, -0.2, 0.2)
+                ELSEIF t < AB_HINAUF THEN
+                    klavier(hier, ton, 0.44, 0.55, 0.28)
+                    IF t >= 56 THEN klavier(hier, ton + 12, 0.15, 0.6, 0.25)
+                    IF t >= 56 THEN klavier(hier, zweit, 0.2, 0.6, 0.2)
+                ELSEIF t < AB_STERNE THEN
+                    singen(hier, ton, davor, achtel, 0.16 + 0.1 * (t - AB_HINAUF) / 8.0, noten.wegZwischen(t * 8 + s, 512, 576, 500.0, 6500.0), 0.0, 0.0)
+                    IF t < 68 THEN klavier(hier, ton, 0.4, 0.5, 0.25)
+                ELSEIF t < AB_SCHWEBEN THEN
+                    singen(hier, ton, davor, achtel, 0.34, 5400.0, IIF(t < 88, 0.0, 0.2), 0.38)
+                    IF t >= 80 THEN singen(hier, zweit, 0, achtel, 0.13, 3200.0, -0.2, 0.38)
+                ELSEIF t < AB_LICHT THEN
+                    glas(hier, ton + 12, 0.16, 0.25, 0.2)
+                ELSEIF t < AB_AUS THEN
+                    singen(hier, ton, davor, achtel, 0.32, 5800.0, IIF(t < 128, 0.05, 0.2), 0.38)
+                    singen(hier, zweit, 0, achtel, 0.14, 3200.0, -0.2, 0.38)
+                    klavier(hier, ton + 12, 0.28, 0.4, 0.3)
+                ELSE
+                    klavier(hier, ton, 0.46, 0.6, 0.35)
+                    klavier(hier, zweit, 0.18, 0.6, 0.2)
+                END IF
+            NEXT
+        END IF
+        ' Die linke Hand des Klaviers: gebrochene Akkorde
+        IF (t >= AB_WAL AND t < 68) OR (t >= AB_AUS AND t < AB_AUS + 8) THEN
+            FOR k = 0 TO 3
+                klavier(ab + k * 4 * SCHRITT + INT(streu(t * 4 + k) * 500.0), IIF(k = 0, g + IIF(g < 34, 24, 12), noten.akkTon(nr, k) - IIF(k = 1, 12, 0)), IIF(k = 0, 0.28, 0.17), 0.5, 0.1)
+            NEXT
+        END IF
+        ' Gegenstimme
+        IF (t >= 88 AND t < AB_SCHWEBEN) THEN
+            FOR k = 0 TO 1
+                streichen(ab + k * 8 * SCHRITT, noten.gegen[(t - 88) * 2 + k], 0.24, 0.5)
+            NEXT
+        END IF
+
+        ' --- Glas: Funken im Intro, in der Tiefe und im Ausklang ---
+        IF t < AB_QUALLEN + 8 OR (t >= AB_WAL AND t < AB_HINAUF) OR t >= AB_AUS THEN
+            IF t < TAKTE - 2 THEN
+                FOR k = 0 TO 2
+                    IF streu(t * 7 + k * 3) < 0.6 THEN
+                        glas(ab + INT(streu(t * 11 + k) * 15.9) * SCHRITT, noten.zupfTon(nr, 4 + INT(streu(t * 13 + k) * 7.9)), 0.07 + 0.06 * streu(t + k * 19), 1.6 * (streu(t * 3 + k) - 0.5), 0.0)
+                    END IF
+                NEXT
+            END IF
+        END IF
+        IF t = AB_AUS + 8 THEN
+            klavier(ab, 45, 0.5, 0.6, 0.2) : klavier(ab + 900, 57, 0.4, 0.6, 0.2) : klavier(ab + 2200, 64, 0.4, 0.6, 0.2)
+            klavier(ab + 3600, 71, 0.45, 0.7, 0.3) : klavier(ab + 5200, 76, 0.5, 0.8, 0.4)
+        END IF
+
+        ' --- Wal ---
+        DIM rn AS INTEGER
+        FOR rn = 0 TO LEN(noten.rufTakt) - 1
+            IF noten.rufTakt[rn] = t THEN
+                DIM rs AS INTEGER : rs = ab + noten.rufSchritt[rn] * SCHRITT
+                SELECT CASE noten.rufWeg[rn]
+                    CASE 1 : wal(rs, ruf1, noten.rufLaut[rn], noten.rufPan[rn])
+                    CASE 2 : wal(rs, ruf2, noten.rufLaut[rn], noten.rufPan[rn])
+                    CASE 3 : wal(rs, ruf3, noten.rufLaut[rn], noten.rufPan[rn])
+                    CASE 4 : wal(rs, ruf4, noten.rufLaut[rn], noten.rufPan[rn])
+                END SELECT
+            END IF
+        NEXT
+
+        ' --- Wasser ---
+        IF zwei AND (t < AB_TAUCHEN OR t >= AB_AUS) AND t < TAKTE - 2 THEN welle(ab + INT(streu(t) * 30000.0), 0.42, 1.0 * (streu(t + 4) - 0.5), t)
+        IF t = 7 THEN schwall(ab, TAKT_N, 300.0, 2400.0, 0.8, TRUE, 0.22, 0.3, 71)
+        IF t = AB_TAUCHEN THEN
+            platsch(ab, 0.5, 8)
+            blasen(ab + 6000, 34, 3 * TAKT_N, 0.13, 800)
+        END IF
+        IF t > AB_TAUCHEN + 2 AND t < AB_SCHWARM AND t MOD 3 = 0 THEN blasen(ab, 5, TAKT_N, 0.07, t * 100)
+        IF t >= AB_WAL AND t < AB_HINAUF AND t MOD 4 = 1 THEN blasen(ab, 7, TAKT_N, 0.06, t * 100)
+
+        ' --- Uebergaenge ---
+        IF t = AB_QUALLEN OR t = AB_WAL OR t = AB_SCHWEBEN OR t = AB_AUS THEN einsatz(ab, 0.7, t)
+        IF t = AB_SCHWARM OR t = AB_STERNE OR t = AB_LICHT THEN einsatz(ab, 1.0, t)
+        IF t = 24 OR t = 40 OR t = 80 OR t = 88 OR t = 96 OR t = 112 OR t = 128 THEN einsatz(ab, 0.5, t)
+        IF t = AB_STERNE THEN platsch(ab, 0.55, 9)
+        IF t = AB_WAL OR t = AB_SCHWEBEN THEN schwall(ab, 3 * TAKT_N, 5000.0, 250.0, 0.9, FALSE, 0.3, 0.5, t)
+        IF t = 30 OR t = 46 OR t = 118 OR t = 86 THEN schwall(ab, 2 * TAKT_N, 500.0, 8000.0, 1.2, TRUE, 0.3, 0.3, t)
+        IF t = AB_HINAUF + 4 THEN
+            schwall(ab, 4 * TAKT_N - SCHLAG_N, 300.0, 9000.0, 1.3, TRUE, 0.42, 0.35, t)
+            zug(ab, 4 * TAKT_N - SCHLAG_N, 54, 0.2)
+        END IF
+        IF t = AB_LICHT - 2 THEN zug(ab, 2 * TAKT_N - 2 * SCHRITT, 54, 0.13)
+        ' der Wirbel: Viertel, Achtel, Sechzehntel -- die letzte Viertel schweigt
+        IF (t >= 66 AND t < AB_STERNE) OR (t >= 118 AND t < AB_LICHT) THEN
+            DIM rest AS INTEGER : rest = IIF(t < AB_STERNE, AB_STERNE, AB_LICHT) - t
+            DIM schritt2 AS INTEGER : schritt2 = IIF(rest > 4, 4, IIF(rest > 2, 2, 1))
+            FOR s = 0 TO IIF(rest = 1, 11, 15) STEP schritt2
+                wirbelSchlag(ab + s * SCHRITT, 0.1 + 0.2 * (1.0 - (rest - s / 16.0) / 6.0), 1.0 - rest / 6.0, t * 16 + s)
+            NEXT
+        END IF
+    END SUB
+
+    ' --- Ausschreiben ---
+    DIM takt AS INTEGER
+
+    SUB Init(abTakt AS INTEGER)
+        SUPER.Init()
+        noten = NEW Partitur()
+        kickL = feld(KICK_N)
+        kickBauen(kickL)
+        takt = abTakt
+        ' die Schwankung im Hall an der Stelle, an der sie waere
+        hZ[9] = abTakt * TAKT_N / 16.0 * 0.00137
+        ruf1 = [0.0, 49.0, 0.5, 54.0, 1.7, 61.0, 2.6, 61.0, 3.6, 57.0, 4.4, 54.0]
+        ruf2 = [0.0, 66.0, 0.35, 69.0, 1.1, 66.0, 1.9, 61.0, 2.8, 57.0]
+        ruf3 = [0.0, 42.0, 0.8, 45.0, 1.6, 57.0, 2.0, 73.0, 2.5, 71.0, 3.4, 66.0, 4.6, 66.0]
+        ruf4 = [0.0, 54.0, 0.7, 57.0, 1.5, 54.0, 2.3, 49.0, 3.6, 47.0]
+    END SUB
+
+    ' Die naechsten acht Takte (hoechstens bis `bis`) nach `aus` ab `ausAb`
+    SUB block(bis AS INTEGER, aus AS BUFFER, ausAb AS INTEGER)
+        DIM anz AS INTEGER : anz = MIN(BLOCK_TAKTE, bis - takt)
+        DIM gr[9] AS FLOAT
+        DIM tr[9] AS FLOAT
+        DIM du[9] AS FLOAT
+        DIM fa[9] AS FLOAT
+        DIM k AS INTEGER
+        FOR k = 0 TO anz - 1
+            IF takt + k < TAKTE THEN taktSchreiben(takt + k, k * TAKT_N)
+        NEXT
+        FOR k = 0 TO 8
+            gr[k] = noten.musikGrenze(takt + k)
+            tr[k] = noten.trommelGrenze(takt + k)
+            fa[k] = noten.faderBei(takt + k)
+            du[k] = IIF(takt + k >= AB_QUALLEN AND noten.kickAn(takt + k, 0), 0.6, 0.0)
+        NEXT
+        blockFertig(anz * TAKT_N, gr, tr, du, fa, noten.nachhallBei(takt), aus, ausAb)
+        takt = takt + anz
+    END SUB
+END CLASS
+
+' --- Die Spur rechnen -----------------------------------------------------------------------
+' Ein Auftrag rechnet die Takte `von` bis `bis` und legt sie als rohe Werte
+' in eine Datei. Er beginnt acht Takte frueher: so sind Nachhall, Echo und
+' Kompressor an der Nahtstelle schon dort, wo sie beim Durchrechnen waeren.
+CONST SPUR_TAKTE = 150
+
+FUNCTION spurTeil(von AS INTEGER, bis AS INTEGER, datei AS STRING) AS STRING
+    DIM vor AS INTEGER : vor = IIF(von > 0, BLOCK_TAKTE, 0)
+    DIM sp AS Spieler : sp = NEW Spieler(von - vor)
+    DIM b AS BUFFER : b = BUFFER_NEW((bis - von + vor) * TAKT_N * 4)
+    WHILE sp.takt < bis
+        sp.block(bis, b, (sp.takt - von + vor) * TAKT_N * 4)
+        ' ein Zeichen je Block: daran sieht das Startbild, wie weit wir sind
+        FILE_APPEND(datei + ".n", ".")
+    WEND
+    FILE_WRITE_BYTES(datei, BUFFER_SLICE(b, vor * TAKT_N * 4, BUFFER_LEN(b)))
+    RETURN "fertig"
+END FUNCTION
+
+' Der Kopf einer WAV-Datei: Stereo, 16 Bit
+FUNCTION wavKopf(bytes AS INTEGER) AS BUFFER
+    DIM k AS BUFFER : k = BUFFER_FROM_STRING("RIFF....WAVEfmt ....................data....")
+    BUFFER_SET_U32(k, 4, 36 + bytes)
+    BUFFER_SET_U32(k, 16, 16)
+    BUFFER_SET_U16(k, 20, 1)
+    BUFFER_SET_U16(k, 22, 2)
+    BUFFER_SET_U32(k, 24, RATE)
+    BUFFER_SET_U32(k, 28, RATE * 4)
+    BUFFER_SET_U16(k, 32, 4)
+    BUFFER_SET_U16(k, 34, 16)
+    BUFFER_SET_U32(k, 40, bytes)
+    RETURN k
+END FUNCTION
+
+' === END IMPORT stueck.dh ===
+
+CONST BREITE = 1280
+CONST HOEHE = 720
+CONST TAKT_S = 1.8459863945578231     ' TAKT_N / RATE
+' Wer an klang.dh oder stueck.dh etwas aendert, zaehlt hier weiter -- sonst
+' spielt die Demo die Musik, die vom letzten Mal im Temp-Ordner liegt.
+CONST MUSIK_STAND = 2
+
+' --- Argumente --------------------------------------------------------------
+DIM abTakt AS FLOAT
+DIM imFenster AS BOOLEAN : imFenster = TRUE    ' Browser: das Vollbild macht die Seite
+DIM stumm AS BOOLEAN
+DIM messen AS BOOLEAN
+DIM wavZiel AS STRING
+DIM fremd AS STRING
+DIM kennung AS STRING        ' Name der Zwischendateien dieses Laufs
+DIM nurTeil AS INTEGER : nurTeil = -1
+' Guete der Bilder in fuenf Stufen: weniger Schritte in den Shadern und eine
+' kleinere Rechenaufloesung (POSTFX mit Massstab). Ohne --stufe/--leicht geht
+' eine Szene, deren Bilder langsamer als 50 je Sekunde sind, von selbst eine
+' Stufe herunter.
+DIM stufeGuete AS ARRAY OF FLOAT : stufeGuete = [1.0, 0.85, 0.75, 0.65, 0.55]
+DIM stufeMass AS ARRAY OF FLOAT : stufeMass = [1.0, 0.85, 0.72, 0.6, 0.5]
+DIM festeStufe AS INTEGER : festeStufe = -1
+DIM ai AS INTEGER
+WHILE ai < ARGC()
+    SELECT CASE ARG$(ai)
+        CASE "--ab"
+            ai = ai + 1 : abTakt = CLAMP(VAL(ARG$(ai)), 0.0, TAKTE - 1.0)
+        CASE "--fenster"
+            imFenster = TRUE
+        CASE "--leicht"
+            festeStufe = 3
+        CASE "--stufe"
+            ai = ai + 1 : festeStufe = CLAMP(VAL(ARG$(ai)), 0, 4)
+        CASE "--messen"
+            messen = TRUE
+        CASE "--stumm"
+            stumm = TRUE
+        CASE "--teil"
+            ' nur fuer sich selbst: ein Teil der Musik (musikBeginnen)
+            nurTeil = VAL(ARG$(ai + 1)) : kennung = ARG$(ai + 2) : ai = ai + 2
+        CASE "--wav"
+            ai = ai + 1 : wavZiel = ARGPATH$(ai)
+        CASE ELSE
+            fremd = ARG$(ai)
+    END SELECT
+    ai = ai + 1
+WEND
+IF fremd <> "" THEN
+    PRINT "unbekannt: "; fremd; " (--fenster, --ab n, --leicht, --stufe n, --wav datei, --stumm, --messen)"
+    END
+END IF
+' Unter einer festen Bildzahl (Pruefungen, Bildaufnahmen) haengt nichts an der
+' Uhr des Rechners: ohne --stufe gilt dann Stufe 0.
+IF festeStufe < 0 AND GETENV$("DHRT_FRAMES") <> "" THEN festeStufe = 0
+
+' --- Die Musik rechnen --------------------------------------------------------
+' Acht Auftraege nebeneinander, jeder ein Stueck des Titels (mit acht Takten
+' Vorlauf, damit Hall und Echo an der Naht schon klingen). Jeder schreibt
+' seine Rohdaten in eine Datei, am Ende kommt alles hintereinander.
+CONST TEILE = 8
+DIM auftrag[TEILE] AS TASK_JOB
+DIM kind[TEILE] AS PROCESS
+DIM alsKind AS BOOLEAN
+
+FUNCTION teilGrenze(i AS INTEGER) AS INTEGER
+    RETURN MIN(SPUR_TAKTE, ((19 * i) \ TEILE) * BLOCK_TAKTE)
+END FUNCTION
+FUNCTION teilDatei(i AS INTEGER) AS STRING
+    RETURN TEMPDIR$() + "/tiefenlicht-" + kennung + "-" + STR$(i) + ".raw"
+END FUNCTION
+
+SUB musikBeginnen()
+    ' eigene Namen je Lauf: zwei Demos nebeneinander stoeren sich nicht
+    kennung = UUID4$()
+    DIM i AS INTEGER
+    ' TASK_START braucht den Quelltext; als eigenstaendiges Programm (dhrt
+    ' --export) startet die Demo stattdessen sich selbst mit --teil
+    TRY
+        auftrag[0] = TASK_START(spurTeil, teilGrenze(0), teilGrenze(1), teilDatei(0))
+    CATCH fehler
+        alsKind = TRUE
+    END TRY
+    FOR i = 0 TO TEILE - 1
+        IF alsKind THEN
+            kind[i] = PROCESS_START(EXEPATH$(), "--teil", STR$(i), kennung)
+        ELSEIF i > 0 THEN
+            auftrag[i] = TASK_START(spurTeil, teilGrenze(i), teilGrenze(i + 1), teilDatei(i))
+        END IF
+    NEXT
+END SUB
+
+FUNCTION musikFertig() AS BOOLEAN
+    DIM i AS INTEGER
+    FOR i = 0 TO TEILE - 1
+        IF alsKind THEN
+            IF PROCESS_RUNNING(kind[i]) THEN RETURN FALSE
+        ELSEIF NOT TASK_READY(auftrag[i]) THEN
+            RETURN FALSE
+        END IF
+    NEXT
+    RETURN TRUE
+END FUNCTION
+
+' 0..1: die gerechneten Bloecke (samt Vorlauf) von allen
+FUNCTION musikAnteil() AS FLOAT
+    DIM i AS INTEGER
+    DIM n AS INTEGER
+    FOR i = 0 TO TEILE - 1
+        IF FILE_EXISTS(teilDatei(i) + ".n") THEN n = n + FILE_SIZE(teilDatei(i) + ".n")
+    NEXT
+    RETURN MIN(1.0, n / (19.0 + TEILE - 1))
+END FUNCTION
+
+SUB musikAufraeumen()
+    DIM i AS INTEGER
+    FOR i = 0 TO TEILE - 1
+        IF FILE_EXISTS(teilDatei(i)) THEN FILE_DELETE(teilDatei(i))
+        IF FILE_EXISTS(teilDatei(i) + ".n") THEN FILE_DELETE(teilDatei(i) + ".n")
+    NEXT
+END SUB
+
+' Alles hintereinander in eine WAV-Datei. Erst unter anderem Namen, dann
+' umbenannt: eine halbe Datei gibt es nie.
+SUB musikSchreiben(ziel AS STRING)
+    DIM b AS BUFFER : b = wavKopf(SPUR_TAKTE * TAKT_N * 4)
+    DIM i AS INTEGER
+    FOR i = 0 TO TEILE - 1
+        DIM meldung AS STRING : meldung = "fertig"
+        IF NOT alsKind THEN
+            meldung = TASK_RESULT$(auftrag[i])
+        ELSEIF PROCESS_CODE(kind[i]) <> 0 THEN
+            meldung = PROCESS_ERR$(kind[i])
+        END IF
+        IF meldung <> "fertig" THEN THROW "Musik, Teil " + STR$(i) + ": " + meldung
+        b = BUFFER_CONCAT(b, FILE_READ_BYTES(teilDatei(i)))
+    NEXT
+    DIM vorlaeufig AS STRING : vorlaeufig = ziel + "." + kennung
+    FILE_WRITE_BYTES(vorlaeufig, b)
+    IF FILE_EXISTS(ziel) THEN FILE_DELETE(ziel)
+    FILE_RENAME(vorlaeufig, ziel)
+    musikAufraeumen()
+END SUB
+
+IF nurTeil >= 0 THEN
+    PRINT spurTeil(teilGrenze(nurTeil), teilGrenze(nurTeil + 1), teilDatei(nurTeil))
+    END
+END IF
+IF wavZiel <> "" THEN
+    musikBeginnen()
+    WHILE NOT musikFertig() : SLEEP(10) : WEND
+    musikSchreiben(wavZiel)
+    PRINT "geschrieben: "; wavZiel
+    END
+END IF
+
+' --- Fenster, Schrift, Shader ---------------------------------------------------
+SCREEN(BREITE, HOEHE, "Tiefenlicht -- eine Demo in Drachenhauch", 1)
+SETFPS(0)    ' Browser: den Takt gibt der Bildschirm vor
+WINDOW_ESC_QUIT(FALSE)
+IF NOT imFenster THEN
+    SET_FULLSCREEN(TRUE)
+    MOUSE_SET_VISIBLE(FALSE)
+END IF
+
+DIM schriftGross AS INTEGER : schriftGross = LOADFONT("serif", 72)
+DIM schrift AS INTEGER : schrift = LOADFONT("sans", 32)
+
+' Der gemeinsame Vorspann (Angaben, Rauschen, der Wal) steht vor jeder Szene
+FUNCTION quelle(name AS STRING) AS STRING
+    RETURN BUFFER_TO_STRING$(FILE_READ_BYTES("assets/shader/" + name))
+END FUNCTION
+DIM vorspann AS STRING : vorspann = quelle("gemeinsam.glsl")
+FUNCTION szene(name AS STRING) AS INTEGER
+    DIM h AS INTEGER : h = SHADER_LOAD(vorspann + CHR$(10) + quelle(name + ".fs"))
+    RETURN h
+END FUNCTION
+
+' Die Zeichenflaeche: im Fenster 1280 x 720, im Vollbild je nach Bildschirm
+' mehr. Alle Angaben fuer die Schrift zaehlen in 720 Zeilen und wachsen mit.
+DIM flB AS INTEGER
+DIM flH AS INTEGER
+DIM flMass AS FLOAT : flMass = 1.0
+SUB flaecheMessen()
+    IF flB = SCREEN_WIDTH() AND flH = SCREEN_HEIGHT() THEN RETURN
+    flB = SCREEN_WIDTH() : flH = SCREEN_HEIGHT()
+    flMass = MIN(flB / 1280.0, flH / 720.0)
+    DIM i AS INTEGER
+    FOR i = 0 TO SZENEN - 1 : SHADER_SET2(szSh[i], "resolution", flB, flH) : NEXT
+END SUB
+' Zeile y von 720 auf der Flaeche
+FUNCTION zeile(y AS INTEGER) AS INTEGER
+    RETURN flH \ 2 + INT((y - 360) * flMass)
+END FUNCTION
+
+' --- Ablauf der Bilder ------------------------------------------------------------
+' Je Szene: ab welchem Takt, wie der Schnitt davor aussieht (Licht oder
+' Dunkel, wie viele Takte davor und danach) und welche Farbe das Licht hat.
+CONST SZENEN = 9
+DIM szName AS ARRAY OF STRING : szName = ["meer", "tiefe", "quallen", "schwarm", "wal", "sterne", "schweben", "licht", "meer"]
+DIM szAb AS ARRAY OF INTEGER : szAb = [AB_MOND, AB_TAUCHEN, AB_QUALLEN, AB_SCHWARM, AB_WAL, AB_STERNE, AB_SCHWEBEN, AB_LICHT, AB_AUS]
+DIM szLicht AS ARRAY OF INTEGER : szLicht = [0, 1, 0, 1, 0, 1, 1, 1, 1]
+DIM szVor AS ARRAY OF FLOAT : szVor = [0.0, 0.25, 1.5, 1.0, 0.5, 2.0, 1.0, 1.5, 2.0]
+DIM szNach AS ARRAY OF FLOAT : szNach = [2.0, 1.0, 1.5, 1.25, 2.0, 1.0, 2.0, 2.0, 3.0]
+DIM szR AS ARRAY OF FLOAT : szR = [0.0, 0.55, 0.0, 0.5, 0.0, 0.75, 0.75, 1.0, 0.92]
+DIM szG AS ARRAY OF FLOAT : szG = [0.0, 0.85, 0.0, 0.85, 0.0, 0.9, 0.65, 0.78, 0.78]
+DIM szB AS ARRAY OF FLOAT : szB = [0.0, 0.95, 0.0, 1.0, 0.0, 1.0, 1.0, 0.5, 0.98]
+DIM szSh[SZENEN] AS INTEGER
+DIM si AS INTEGER
+FOR si = 0 TO SZENEN - 2 : szSh[si] = szene(szName[si]) : NEXT
+szSh[SZENEN - 1] = szSh[0]
+
+' --- Guete --------------------------------------------------------------------------
+' Je Szene die gewaehlte Stufe (-1 = noch nicht gezeigt); eine neue beginnt
+' eine Stufe ueber der tiefsten bisher, damit sie nicht erst stockt.
+DIM stufeJe[SZENEN] AS INTEGER
+FOR si = 0 TO SZENEN - 1 : stufeJe[si] = -1 : NEXT
+DIM tiefsteStufe AS INTEGER
+DIM letzteSzene AS INTEGER : letzteSzene = -1
+DIM messBilder AS INTEGER
+DIM messSumme AS FLOAT
+DIM messLetzt AS FLOAT
+FUNCTION stufeBei(nr AS INTEGER) AS INTEGER
+    IF festeStufe >= 0 THEN RETURN festeStufe
+    ' gemessen wird an der Wanduhr: GET_TIME geht unter fester Bildzahl mit
+    ' den Bildern, TIMER nicht
+    DIM jetzt AS FLOAT : jetzt = TIMER()
+    IF nr <> letzteSzene THEN
+        letzteSzene = nr
+        IF stufeJe[nr] < 0 THEN stufeJe[nr] = MAX(0, tiefsteStufe - 1)
+        ' die ersten Bilder einer Szene zaehlen nicht (der Grafiktreiber
+        ' uebersetzt den Shader oft erst beim ersten Zeichnen)
+        messBilder = -20 : messSumme = 0.0
+    ELSE
+        messBilder = messBilder + 1
+        IF messBilder > 0 THEN messSumme = messSumme + (jetzt - messLetzt)
+        IF messBilder >= 30 THEN
+            IF messSumme / messBilder > 0.02 AND stufeJe[nr] < 4 THEN
+                stufeJe[nr] = stufeJe[nr] + 1
+                tiefsteStufe = MAX(tiefsteStufe, stufeJe[nr])
+                IF messen THEN PRINT "Szene "; szName[nr]; " -> Stufe "; stufeJe[nr]
+            END IF
+            messBilder = 0 : messSumme = 0.0
+        END IF
+    END IF
+    messLetzt = jetzt
+    RETURN stufeJe[nr]
+END FUNCTION
+
+' --- Was die Bilder von der Musik wissen -------------------------------------------
+' Nichts wird aus dem Klang herausgehoert: die Bilder lesen dieselben Noten
+' wie die Instrumente (Partitur in stueck.dh).
+DIM noten AS Partitur : noten = NEW Partitur()
+
+' Huellkurve der Bassdrum, 1 auf dem Schlag
+FUNCTION kickBei(takt AS FLOAT) AS FLOAT
+    DIM v AS INTEGER : v = INT(FLOOR(takt * 4.0))
+    IF v < 0 OR NOT noten.kickAn(v \ 4, v MOD 4) THEN RETURN 0.0
+    RETURN EXP(-(takt * 4.0 - v) * 3.2) * IIF(v \ 4 < AB_QUALLEN, 0.5, 1.0)
+END FUNCTION
+
+' Huellkurve des Basses: er spielt die drei Sechzehntel nach jedem Schlag
+FUNCTION pulsBei(takt AS FLOAT) AS FLOAT
+    DIM s AS INTEGER : s = INT(FLOOR(takt * 16.0))
+    IF s < 0 OR NOT noten.kickAn(s \ 16, (s \ 4) MOD 4) THEN RETURN 0.15
+    RETURN IIF(s MOD 4 = 0, 0.25, 0.35 + 0.65 * EXP(-(takt * 16.0 - s) * 1.6))
+END FUNCTION
+
+' Das Thema: wie frisch der Ton ist, der gerade klingt; `tonHoehe` dazu 0..1.
+' Schweigt das Thema, atmet das Bild auf den halben Takten.
+DIM tonHoehe AS FLOAT : tonHoehe = 0.5
+FUNCTION tonBei(takt AS FLOAT) AS FLOAT
+    DIM tt AS INTEGER : tt = noten.themaTakt(INT(FLOOR(takt)))
+    IF tt < 0 THEN RETURN 0.45 * EXP(-(takt * 2.0 - FLOOR(takt * 2.0)) * 2.0)
+    DIM p AS FLOAT : p = (tt + takt - FLOOR(takt)) * 8.0
+    DIM a AS INTEGER : a = INT(FLOOR(p))
+    WHILE a > 0 AND noten.thema[a] = -1 : a = a - 1 : WEND
+    tonHoehe = CLAMP((noten.thema[a] - 68) / 17.0, 0.0, 1.0)
+    RETURN EXP(-(p - a) * 0.55)
+END FUNCTION
+
+' Ein Wal ruft: schwillt an und verklingt ueber knapp zwei Takte
+FUNCTION rufBei(takt AS FLOAT) AS FLOAT
+    DIM s AS FLOAT
+    DIM i AS INTEGER
+    FOR i = 0 TO LEN(noten.rufTakt) - 1
+        DIM x AS FLOAT : x = (takt - noten.rufTakt[i] - noten.rufSchritt[i] / 16.0) / 1.8
+        IF x > 0.0 AND x < 1.0 THEN s = MAX(s, SIN(PI * SQR(x)) * MIN(1.0, 0.4 + noten.rufLaut[i] * 1.8))
+    NEXT
+    RETURN s
+END FUNCTION
+
+' Die Farbe jedes Akkords: in der Tiefe von Blau nach Tuerkis und Violett, im
+' Licht (8..16) warm. Die Bilder ziehen ihr weich nach.
+DIM akkR AS ARRAY OF FLOAT : akkR = [0.30, 0.15, 0.10, 0.45, 0.60, 0.85, 0.20, 0.35, 1.0, 1.0, 1.0, 0.95, 0.85, 1.0, 1.0, 1.0, 1.0]
+DIM akkG AS ARRAY OF FLOAT : akkG = [0.40, 0.65, 0.90, 0.55, 0.30, 0.35, 0.80, 0.50, 0.75, 0.62, 0.48, 0.55, 0.50, 0.80, 0.55, 0.68, 0.80]
+DIM akkB AS ARRAY OF FLOAT : akkB = [1.00, 1.00, 0.85, 1.00, 1.00, 0.85, 0.95, 1.00, 0.45, 0.50, 0.60, 0.80, 0.90, 0.50, 0.60, 0.45, 0.55]
+DIM farbeR AS FLOAT
+DIM farbeG AS FLOAT
+DIM farbeB AS FLOAT
+
+' --- Der Schwarm ------------------------------------------------------------------------
+' Fuenftausend kleine Fische in EINEM Zeichenaufruf (MODEL_INSTANCED), jeder mit
+' eigener Lage, Richtung und Farbe. Alle vier Takte nehmen sie eine neue
+' Gestalt an: ein Strudel, eine atmende Kugel, eine Doppelhelix -- und zum
+' Schluss der Wal, dem wir gleich begegnen.
+CONST FISCHE = 3000
+' Wo es keinen Maschinencode gibt (im Browser), wird gestaffelt: je Bild ist nur
+' jeder SCHUB-te Fisch dran, und seine Richtung und Farbe nur jedes TRAEGE-te
+' Mal. Hier rechnet jedes Bild alle ganz.
+CONST SCHUB = 3
+CONST TRAEGE = 2
+CONST FISCHMASS = 1.29
+DIM fisch AS INTEGER : fisch = MESH_SPHERE(1.0, 7, 10)
+DIM schwanz AS INTEGER : schwanz = MESH_CONE(1.0, 1.0, 8)
+' die Schwanzflosse: ein flacher Kegel hinten am Rumpf (der eine Kugel ist)
+DIM anRumpf AS MAT4 : anRumpf = MAT4_MUL(MAT4_TRANSLATE(0.0, 0.0, -1.42), MAT4_MUL(MAT4_ROTATE_X(PI / 2.0), MAT4_SCALE(0.22, 0.78, 0.95)))
+DIM fA[FISCHE] AS FLOAT       ' drei feste Zufallszahlen je Fisch
+DIM fB[FISCHE] AS FLOAT
+DIM fC[FISCHE] AS FLOAT
+DIM fX[FISCHE] AS FLOAT       ' wo er ist
+DIM fY[FISCHE] AS FLOAT
+DIM fZ[FISCHE] AS FLOAT
+DIM fVX[FISCHE] AS FLOAT      ' wo er war, als seine Richtung zuletzt dran war
+DIM fVY[FISCHE] AS FLOAT
+DIM fVZ[FISCHE] AS FLOAT
+DIM fWX[FISCHE] AS FLOAT      ' sein Platz am Wal (ohne Schwimmwelle)
+DIM fWY[FISCHE] AS FLOAT
+DIM fWZ[FISCHE] AS FLOAT
+DIM fDreh[FISCHE] AS MAT4     ' Richtung und Groesse, noch ohne Ort
+DIM fMat[FISCHE] AS MAT4
+DIM fSchwanz[FISCHE] AS MAT4
+DIM fFarbe[FISCHE] AS INTEGER
+DIM kamX AS FLOAT
+DIM kamY AS FLOAT
+DIM kamZ AS FLOAT
+
+SUB schwarmVorbereiten()
+    ' Licht von oben: der Ruecken hell, der Bauch im Schatten
+    LIGHT_ENABLE()
+    LIGHT_AMBIENT(RGB(255, 255, 255), 0.5)
+    LIGHT_DIRECTIONAL(-0.2, -1.0, -0.3, RGB(255, 255, 255))
+    RANDOMIZE(11)
+    DIM i AS INTEGER
+    FOR i = 0 TO FISCHE - 1
+        fA[i] = RND() : fB[i] = RND() : fC[i] = RND()
+        ' unsichtbar, bis er das erste Mal dran war
+        fDreh[i] = MAT4_SCALE(0.0, 0.0, 0.0) : fMat[i] = fDreh[i] : fSchwanz[i] = fDreh[i]
+        ' Platz am Wal -- dieselben Masse wie walRadius und wal in gemeinsam.glsl
+        DIM u AS FLOAT
+        DIM w AS FLOAT
+        u = fA[i]
+        IF i MOD 10 < 7 THEN
+            ' Rumpf: mehr Fische, wo er dicker ist
+            WHILE RND() > 0.25 + 1.1 * u ^ 0.6 * (1.0 - u) : u = RND() : WEND
+            w = fB[i] * 2.0 * PI
+            DIM r AS FLOAT : r = 3.12 * SQR(u) * (1.0 - u) ^ 1.18 + 0.14
+            fWX[i] = COS(w) * r * LERP(1.06, 0.72, u)
+            fWY[i] = SIN(w) * r * 0.95
+            fWZ[i] = -5.4 + 11.2 * u
+        ELSEIF i MOD 10 < 9 THEN
+            ' Brustflossen
+            fWX[i] = IIF(i MOD 2 = 0, 1.0, -1.0) * (0.95 + 2.75 * u)
+            fWY[i] = -0.55 - 1.35 * u
+            fWZ[i] = -2.0 + 1.75 * u + (fB[i] - 0.5) * (0.95 - 0.7 * u)
+        ELSE
+            ' Fluke
+            u = fA[i] * 2.0 - 1.0
+            fWX[i] = u * 2.5
+            fWY[i] = 0.0
+            fWZ[i] = 5.65 + 1.05 * u * u + 0.25 * ABS(u) + fB[i] * 0.62 * SQR(1.0 - ABS(u))
+        END IF
+    NEXT
+END SUB
+
+' Wohin die Fische in Gestalt g gehoeren: fuellt zX, zY, zZ. Je Gestalt eine
+' eigene Schleife nur mit Zahlen -- die laeuft als Maschinencode.
+DIM zX[FISCHE] AS FLOAT
+DIM zY[FISCHE] AS FLOAT
+DIM zZ[FISCHE] AS FLOAT
+SUB gestalt(g AS INTEGER, ab AS INTEGER, anz AS INTEGER, zeit AS FLOAT, kick AS FLOAT)
+    DIM i AS INTEGER
+    DIM w AS FLOAT
+    DIM r AS FLOAT
+    DIM l AS FLOAT
+    DIM q AS FLOAT
+    SELECT CASE g
+        CASE 0
+            ' der Strudel: oben weit, unten eng, innen schneller
+            FOR i = ab TO anz - 1 STEP SCHUB
+                l = fA[i] * 2.0 - 1.0
+                r = 1.6 + 1.7 * (l + 1.0) + fC[i] * fC[i] * 3.2
+                w = fB[i] * 2.0 * PI + zeit * 5.2 / (r + 1.4) + l * 1.2
+                zX[i] = COS(w) * r
+                zY[i] = l * 5.2 + 0.4 * SIN(w * 3.0 + zeit)
+                zZ[i] = SIN(w) * r
+            NEXT
+        CASE 1
+            ' die Kugel: Breitenkreise gegeneinander, sie atmet mit der Bassdrum
+            FOR i = ab TO anz - 1 STEP SCHUB
+                l = 2.0 * fA[i] - 1.0
+                q = SQR(1.0 - l * l)
+                r = 5.0 + 0.7 * kick + 0.5 * SIN(l * 9.0 + zeit * 2.2) - fC[i] * fC[i] * 2.4
+                w = 0.75
+                IF INT((l + 1.0) * 4.0) MOD 2 = 1 THEN w = -0.75
+                w = fB[i] * 2.0 * PI + zeit * w
+                zX[i] = COS(w) * q * r
+                zY[i] = l * r
+                zZ[i] = SIN(w) * q * r
+            NEXT
+        CASE 2
+            ' die Doppelhelix: zwei Baender und dazwischen Sprossen
+            FOR i = ab TO anz - 1 STEP SCHUB
+                l = (fA[i] - 0.5) * 21.0
+                IF i MOD 5 = 0 THEN
+                    l = FLOOR(l / 1.05) * 1.05
+                    w = l * 0.52 + zeit * 0.9
+                    r = (fB[i] * 2.0 - 1.0) * 3.1
+                ELSE
+                    w = l * 0.52 + zeit * 0.9 + (i MOD 2) * PI
+                    r = 3.1 + (fC[i] - 0.5) * 0.9
+                END IF
+                zX[i] = l + (fB[i] - 0.5) * 0.5
+                zY[i] = COS(w) * r
+                zZ[i] = SIN(w) * r
+            NEXT
+        CASE 3
+            ' der Wal, er schwimmt
+            FOR i = ab TO anz - 1 STEP SCHUB
+                l = fWZ[i]
+                q = CLAMP((l + 4.0) / 11.0, 0.0, 1.0)
+                q = q * q * (3.0 - 2.0 * q)
+                w = SIN(l * 0.42 - zeit * 2.0) * (0.10 + 0.85 * q * q)
+                IF i MOD 10 = 7 OR i MOD 10 = 8 THEN w = w + 0.55 * fA[i] * SIN(zeit * 1.3)
+                zX[i] = l * 1.45
+                zY[i] = (fWY[i] + w) * 1.45
+                zZ[i] = fWX[i] * 1.45
+            NEXT
+    END SELECT
+END SUB
+
+' Die Verwandlung: wo die Fische in diesem Bild sind (nX..), und wohin sie
+' seither schwimmen (nGier, nNeig)
+DIM nX[FISCHE] AS FLOAT
+DIM nY[FISCHE] AS FLOAT
+DIM nZ[FISCHE] AS FLOAT
+DIM schwarmBild AS INTEGER     ' zaehlt die Bilder, fuer die Staffelung
+DIM nGier[FISCHE] AS FLOAT
+DIM nNeig[FISCHE] AS FLOAT
+DIM nGross[FISCHE] AS FLOAT
+
+SUB schwarmZeichnen(takt AS FLOAT, zeit AS FLOAT, kick AS FLOAT, ton AS FLOAT, stufe AS INTEGER)
+    DIM f AS FLOAT : f = takt - AB_SCHWARM
+    ' Die Kamera umrundet den Schwarm und steht am Ende seitlich vom Wal
+    DIM kw AS FLOAT : kw = -PI / 2.0 + (12.8 - MIN(f, 12.8)) * 0.33 + 0.30 * SIN(zeit * 0.2)
+    DIM kr AS FLOAT : kr = 16.0 - 2.0 * SIN(f * 0.4) + 1.5 * SMOOTHSTEP(8.0, 10.0, f) - 3.0 * SMOOTHSTEP(11.0, 15.0, f)
+    DIM kx AS FLOAT : kx = COS(kw) * kr
+    DIM ky AS FLOAT : ky = 1.5 + 3.5 * SIN(f * 0.33)
+    DIM kz AS FLOAT : kz = SIN(kw) * kr
+    kamX = kx : kamY = ky : kamZ = kz
+    CAMERA3D(kx, ky, kz, 0, 0, 0, 50.0)
+    DIM g AS INTEGER : g = CLAMP(INT(FLOOR(f / 4.0)), 0, 3)
+    DIM im AS FLOAT : im = f - g * 4.0
+    DIM anz AS INTEGER : anz = IIF(stufe >= 3, FISCHE * 6 \ 10, FISCHE)
+    DIM i AS INTEGER
+    DIM m AS FLOAT
+    ' Verwandlung: nicht alle zugleich, und auf einem Bogen; nach der Haelfte
+    ' der vier Takte sind alle da
+    DIM wandel AS BOOLEAN : wandel = g > 0 AND im * 0.85 - 0.55 < 1.0
+    ' wer in diesem Bild dran ist (siehe SCHUB): ab eins jeder SCHUB-te mit
+    ' seinem Ort, ab zwei die mit Richtung und Farbe
+    DIM eins AS INTEGER : eins = schwarmBild MOD SCHUB
+    DIM zwei AS INTEGER : zwei = schwarmBild MOD (SCHUB * TRAEGE)
+    schwarmBild = schwarmBild + 1
+    IF wandel THEN
+        gestalt(g - 1, eins, anz, zeit, kick)
+        FOR i = eins TO anz - 1 STEP SCHUB
+            nX[i] = zX[i] : nY[i] = zY[i] : nZ[i] = zZ[i]
+        NEXT
+    END IF
+    gestalt(g, eins, anz, zeit, kick)
+    IF wandel THEN
+        FOR i = eins TO anz - 1 STEP SCHUB
+            m = CLAMP(im * 0.85 - fC[i] * 0.55, 0.0, 1.0)
+            m = m * m * (3.0 - 2.0 * m)
+            DIM bo AS FLOAT : bo = SIN(m * PI) * 2.2
+            zX[i] = nX[i] + (zX[i] - nX[i]) * m + bo * SIN(fA[i] * 9.0)
+            zY[i] = nY[i] + (zY[i] - nY[i]) * m + bo * COS(fB[i] * 9.0)
+            zZ[i] = nZ[i] + (zZ[i] - nZ[i]) * m + bo * SIN(fB[i] * 7.0 + 2.0)
+        NEXT
+    END IF
+    ' ein wenig Eigensinn
+    DIM e1 AS FLOAT : e1 = zeit * 2.1
+    DIM e2 AS FLOAT : e2 = zeit * 1.7
+    FOR i = eins TO anz - 1 STEP SCHUB
+        fX[i] = zX[i] + 0.13 * SIN(e1 + fA[i] * 50.0)
+        fY[i] = zY[i] + 0.13 * SIN(e2 + fB[i] * 50.0)
+        fZ[i] = zZ[i]
+    NEXT
+    FOR i = zwei TO anz - 1 STEP SCHUB * TRAEGE
+        DIM dx AS FLOAT : dx = fX[i] - fVX[i]
+        DIM dy AS FLOAT : dy = fY[i] - fVY[i]
+        DIM dz AS FLOAT : dz = fZ[i] - fVZ[i]
+        fVX[i] = fX[i] : fVY[i] = fY[i] : fVZ[i] = fZ[i]
+        ' am Wal schwimmen sie der Schnauze nach
+        IF g = 3 THEN
+            m = 1.0
+            IF wandel THEN m = SMOOTHSTEP(0.0, 1.0, im * 0.85 - fC[i] * 0.55)
+            dx = dx - 0.16 * SCHUB * TRAEGE * m
+        END IF
+        nGier[i] = ATAN2(dx, dz)
+        nNeig[i] = -ATAN2(dy, SQR(dx * dx + dz * dz) + 0.000001)
+    NEXT
+    ' Groesse und Licht: die Welle vom Schlag, das Thema, die Naehe
+    DIM welle AS FLOAT : welle = (takt * 4.0 - FLOOR(takt * 4.0)) * 14.0
+    DIM fr AS FLOAT : fr = farbeR
+    DIM fg AS FLOAT : fg = farbeG
+    DIM fbl AS FLOAT : fbl = farbeB
+    FOR i = zwei TO anz - 1 STEP SCHUB * TRAEGE
+        DIM r AS FLOAT : r = SQR(fX[i] * fX[i] + fY[i] * fY[i] + fZ[i] * fZ[i]) - welle
+        DIM wl AS FLOAT : wl = EXP(-r * r * 0.35) * kick
+        nGross[i] = FISCHMASS * (0.028 + 0.030 * fB[i] * fB[i]) * (1.0 + 0.6 * wl)
+        DIM ab AS FLOAT : ab = SQR((fX[i] - kx) * (fX[i] - kx) + (fY[i] - ky) * (fY[i] - ky) + (fZ[i] - kz) * (fZ[i] - kz))
+        DIM fu AS FLOAT : fu = SIN(zeit * 3.0 + fA[i] * 40.0)
+        DIM li AS FLOAT : li = EXP(-(ab - kr + 5.0) * 0.17) * (0.34 + 0.26 * ton + 0.95 * wl + 0.30 * fu * fu)
+        IF g = 3 THEN li = li * (1.0 + 0.9 * MIN(1.0, im * 0.6))
+        ' ganz nah an der Linse verblassen sie
+        li = MIN(li, 1.3) * CLAMP((ab - 1.5) / 4.5, 0.0, 1.0) * 255.0
+        DIM k AS FLOAT : k = fB[i]
+        DIM cr AS FLOAT : cr = 0.15 + (fr - 0.15) * k
+        DIM cg AS FLOAT : cg = 0.85 + (fg - 0.85) * k
+        DIM cb AS FLOAT : cb = 1.0 + (fbl - 1.0) * k
+        IF (i * 37) MOD 101 < 9 THEN
+            cr = 1.0 : cg = 0.55 : cb = 0.75
+        END IF
+        fFarbe[i] = RGB(MIN(255, INT(cr * li)), MIN(255, INT(cg * li)), MIN(255, INT(cb * li)))
+    NEXT
+    FOR i = zwei TO anz - 1 STEP SCHUB * TRAEGE
+        DIM gr AS FLOAT : gr = nGross[i]
+        fDreh[i] = MAT4_MUL(MAT4_ROTATE_Y(nGier[i]), MAT4_MUL(MAT4_ROTATE_X(nNeig[i]), MAT4_SCALE(gr * 0.6, gr, gr * 3.0)))
+    NEXT
+    FOR i = eins TO anz - 1 STEP SCHUB
+        fMat[i] = MAT4_MUL(MAT4_TRANSLATE(fX[i], fY[i], fZ[i]), fDreh[i])
+        fSchwanz[i] = MAT4_MUL(fMat[i], anRumpf)
+    NEXT
+    MODEL_INSTANCED(fisch, fMat, fFarbe, anz)
+    MODEL_INSTANCED(schwanz, fSchwanz, fFarbe, anz)
+END SUB
+
+' --- Schrift -------------------------------------------------------------------------------
+SUB schreiben(tx AS STRING, x AS INTEGER, y AS INTEGER, deck AS FLOAT)
+    TEXT(x, y, tx, RGBA(225, 238, 255, MAX(1, INT(CLAMP(deck, 0.0, 1.0) * 235))))
+END SUB
+SUB mittig(tx AS STRING, y AS INTEGER, groesse AS INTEGER, deck AS FLOAT, gross AS BOOLEAN)
+    IF deck <= 0.01 THEN RETURN
+    SETFONT(IIF(gross, schriftGross, schrift), INT(groesse * flMass))
+    schreiben(tx, (flB - TEXT_WIDTH(tx)) \ 2, zeile(y), deck)
+END SUB
+SUB links(tx AS STRING, y AS INTEGER, groesse AS INTEGER, deck AS FLOAT, gross AS BOOLEAN)
+    IF deck <= 0.01 THEN RETURN
+    SETFONT(IIF(gross, schriftGross, schrift), INT(groesse * flMass))
+    schreiben(tx, INT(84 * flMass), zeile(y), deck)
+END SUB
+
+' Ein- und Ausblenden zwischen zwei Taktzeiten
+FUNCTION zeigen(takt AS FLOAT, von AS FLOAT, bis AS FLOAT) AS FLOAT
+    RETURN SMOOTHSTEP(0.0, 1.0, MIN((takt - von) / 1.2, (bis - takt) / 1.2))
+END FUNCTION
+
+' Eine Zeile deutsch, darunter englisch
+SUB zweisprachig(de AS STRING, en AS STRING, y AS INTEGER, groesse AS INTEGER, deck AS FLOAT)
+    mittig(de, y, groesse, deck, TRUE)
+    mittig(en, y + INT(groesse * 1.35), INT(groesse * 0.62), deck * 0.6, FALSE)
+END SUB
+
+SUB beschriftung(takt AS FLOAT)
+    mittig("T I E F E N L I C H T", 280, 58, zeigen(takt, 1.5, 7.0), TRUE)
+    zweisprachig("eine Reise ins Licht", "a journey into the light", 354, 22, zeigen(takt, 3.0, 7.0))
+    zweisprachig("Lass dich sinken.", "Let yourself sink.", 590, 30, zeigen(takt, 10.0, 14.0))
+    zweisprachig("Hier unten leuchtet das Leben.", "Down here, life glows.", 610, 28, zeigen(takt, 18.0, 23.0))
+    zweisprachig("Viele werden eins.", "Many become one.", 620, 28, zeigen(takt, 41.0, 44.5))
+    zweisprachig("Hörst du den Wal singen?", "Can you hear the whale singing?", 600, 30, zeigen(takt, 49.5, 54.0))
+    zweisprachig("Und der Himmel wird zum Meer.", "And the sky becomes the sea.", 620, 28, zeigen(takt, 82.0, 87.0))
+    zweisprachig("Schwerelos über Wiesen aus Licht.", "Weightless above meadows of light.", 120, 30, zeigen(takt, 106.5, 112.0))
+    zweisprachig("Niemand reist allein.", "No one travels alone.", 56, 28, zeigen(takt, 129.0, 134.0))
+    ' Abspann
+    ' links neben der Glitzerbahn des Mondes
+    links("Tiefenlicht", 300, 54, zeigen(takt, 139.0, 148.2), TRUE)
+    links("von Hans Schnorrenberger", 376, 24, zeigen(takt, 140.0, 148.2), TRUE)
+    links("by Hans Schnorrenberger", 408, 15, 0.6 * zeigen(takt, 140.0, 148.2), FALSE)
+    links("Töne und Bilder: berechnet mit Drachenhauch", 470, 20, zeigen(takt, 141.5, 148.2), TRUE)
+    links("Sound and images: computed with Drachenhauch", 498, 14, 0.6 * zeigen(takt, 141.5, 148.2), FALSE)
+END SUB
+
+' --- Ein Bild -----------------------------------------------------------------------------------
+' takt: wo die Musik steht; blende: Helligkeit beim Einstieg
+SUB bildZeichnen(takt AS FLOAT, zeit AS FLOAT, blende AS FLOAT)
+    DIM nr AS INTEGER
+    DIM i AS INTEGER
+    FOR i = 1 TO SZENEN - 1
+        IF takt >= szAb[i] THEN nr = i
+    NEXT
+    DIM sh AS INTEGER : sh = szSh[nr]
+    DIM kick AS FLOAT : kick = kickBei(takt)
+    DIM ton AS FLOAT : ton = tonBei(takt)
+    DIM stufe AS INTEGER : stufe = stufeBei(nr)
+    DIM ende AS FLOAT : ende = TAKTE + 2.0
+    IF nr < SZENEN - 1 THEN ende = szAb[nr + 1]
+    ' die Blende: Licht oder Dunkel um den Schnitt
+    DIM hell AS FLOAT : hell = blende
+    DIM licht AS FLOAT
+    DIM fl AS INTEGER : fl = nr
+    DIM f AS FLOAT : f = 1.0 - SMOOTHSTEP(0.0, 1.0, (takt - szAb[nr]) / szNach[nr])
+    IF szLicht[nr] = 1 THEN
+        licht = f
+    ELSEIF nr > 0 THEN
+        hell = hell * (1.0 - f)
+    END IF
+    IF nr < SZENEN - 1 THEN
+        f = SMOOTHSTEP(0.0, 1.0, 1.0 - (ende - takt) / szVor[nr + 1])
+        IF szLicht[nr + 1] = 0 THEN
+            hell = hell * (1.0 - f)
+        ELSEIF f > licht THEN
+            licht = f
+            fl = nr + 1
+        END IF
+    ELSE
+        hell = hell * SMOOTHSTEP(0.0, 1.0, (ende - 0.2 - takt) / 1.8)
+    END IF
+
+    flaecheMessen()
+    CLS(BLACK)
+    IF szName[nr] = "schwarm" THEN
+        schwarmZeichnen(takt, zeit, kick, ton, stufe)
+        SHADER_SET3(sh, "kamera", kamX, kamY, kamZ)
+    END IF
+    IF szName[nr] = "meer" THEN SHADER_SET(sh, "ende", IIF(nr > 0, 1.0, 0.0))
+    SHADER_SET(sh, "time", zeit)
+    SHADER_SET(sh, "takt", takt)
+    SHADER_SET(sh, "fort", CLAMP((takt - szAb[nr]) / (ende - szAb[nr]), 0.0, 1.0))
+    SHADER_SET(sh, "kick", kick)
+    SHADER_SET(sh, "puls", pulsBei(takt))
+    SHADER_SET(sh, "ton", ton)
+    SHADER_SET(sh, "hoehe", tonHoehe)
+    SHADER_SET(sh, "ruf", rufBei(takt))
+    SHADER_SET3(sh, "farbe", farbeR, farbeG, farbeB)
+    SHADER_SET(sh, "hell", hell)
+    SHADER_SET(sh, "licht", licht)
+    SHADER_SET3(sh, "lichtFarbe", szR[fl], szG[fl], szB[fl])
+    SHADER_SET(sh, "guete", stufeGuete[stufe])
+    beschriftung(takt)
+    POSTFX(sh, stufeMass[stufe])
+END SUB
+
+SUB farbeSetzen(takt AS FLOAT, anteil AS FLOAT)
+    DIM nr AS INTEGER : nr = noten.akkordNr(CLAMP(INT(FLOOR(takt)), 0, TAKTE - 1))
+    farbeR = farbeR + (akkR[nr] - farbeR) * anteil
+    farbeG = farbeG + (akkG[nr] - farbeG) * anteil
+    farbeB = farbeB + (akkB[nr] - farbeB) * anteil
+END SUB
+
+' --- Los geht es ----------------------------------------------------------------------------------
+schwarmVorbereiten()
+farbeSetzen(abTakt, 1.0)
+
+' Ohne Soundkarte (oder mit --stumm) laufen die Bilder auf der Uhr des
+' Programms.
+DIM mitTon AS BOOLEAN
+IF NOT stumm THEN
+    TRY
+        AUDIO_BUS_VOLUME("music", 1.0)
+        mitTon = TRUE
+    CATCH fehler
+        mitTon = FALSE
+    END TRY
+END IF
+
+DIM beenden AS BOOLEAN
+DIM wav AS STRING : wav = "/tiefenlicht.mp3"    ' Browser: von der Seite geladen
+IF mitTon THEN
+    ' Beim ersten Mal entsteht die Musik (ein paar Sekunden); so lange fuellt
+    ' sich eine feine Linie. Danach liegt sie im Temp-Ordner, und es geht
+    ' sofort los.
+    DIM daUndGanz AS BOOLEAN
+    daUndGanz = TRUE
+    IF NOT daUndGanz THEN
+        musikBeginnen()
+        DIM gezeigt AS FLOAT
+        DIM t0 AS FLOAT : t0 = GET_TIME()
+        DIM fertig AS BOOLEAN
+        WHILE NOT fertig
+            fertig = musikFertig()
+            ' Beenden heisst hier: nichts mehr zeigen, aber warten, bis die
+            ' Auftraege ihre Dateien aus der Hand legen
+            IF QUITREQUESTED() OR KEYHIT(KEY_ESCAPE) THEN beenden = TRUE
+            ' F11: der Browser
+            gezeigt = gezeigt + (musikAnteil() - gezeigt) * 0.08
+            flaecheMessen()
+            CLS(BLACK)
+            DIM auf AS FLOAT : auf = IIF(beenden, 0.0, MIN(1.0, (GET_TIME() - t0) / 1.2))
+            mittig("T I E F E N L I C H T", 290, 40, 0.6 * auf, TRUE)
+            zweisprachig("die Musik wird berechnet ...", "computing the music ...", 366, 18, 0.65 * auf)
+            IF NOT beenden THEN
+                DIM lx AS INTEGER : lx = flB \ 2 - INT(160 * flMass)
+                BOX(lx, zeile(440), lx + INT(320 * flMass), zeile(440) + 1, RGB(16, 30, 48))
+                BOX(lx, zeile(440), lx + INT(320 * gezeigt * flMass), zeile(440) + 1, RGB(120, 200, 230))
+            END IF
+            FLIP()
+        WEND
+        musikSchreiben(wav)
+    END IF
+    IF NOT beenden THEN
+        AUDIO_MUSIC_LOAD(wav)
+        AUDIO_MUSIC_PLAY(0)
+        PRINT "demo-bereit"    ' Browser: jetzt nimmt die Seite ihr Startbild weg
+        IF abTakt > 0 THEN AUDIO_MUSIC_SEEK(abTakt * TAKT_S)
+    END IF
+END IF
+
+DIM uhr AS FLOAT : uhr = abTakt * TAKT_S       ' Sekunden im Stueck
+DIM letzt AS FLOAT : letzt = GET_TIME()
+DIM start AS FLOAT : start = TIMER()
+DIM bilder AS INTEGER
+DIM spitze AS FLOAT
+WHILE NOT beenden
+    IF QUITREQUESTED() OR KEYHIT(KEY_ESCAPE) THEN beenden = TRUE
+    ' F11: der Browser
+    ' Die Uhr laeuft mit der Zeit und zieht weich zur Wiedergabe -- die Stelle
+    ' in der Musik kommt stufig an, das Bild soll trotzdem gleiten.
+    DIM jetzt AS FLOAT : jetzt = GET_TIME()
+    DIM vergangen AS FLOAT : vergangen = MIN(jetzt - letzt, 0.25)
+    letzt = jetzt
+    uhr = uhr + vergangen
+    IF mitTon THEN
+        IF AUDIO_MUSIC_BUSY() THEN
+            ' (gleich nach dem Start meldet sie noch 0, auch mit --ab)
+            DIM stelle AS FLOAT : stelle = AUDIO_MUSIC_GET_POSITION()
+            IF stelle > 0.0 THEN uhr = uhr + (stelle - uhr) * IIF(ABS(stelle - uhr) > 0.1, 1.0, 0.06)
+        END IF
+    END IF
+    DIM takt AS FLOAT : takt = uhr / TAKT_S
+    IF takt >= TAKTE + 2 THEN beenden = TRUE
+    farbeSetzen(takt, 1.0 - EXP(-vergangen * 2.2))
+    bildZeichnen(takt, uhr, SMOOTHSTEP(0.0, 1.0, (uhr - abTakt * TAKT_S) / IIF(abTakt = 0, 3.0, 0.5)))
+    FLIP()
+    bilder = bilder + 1
+    IF messen AND mitTon THEN spitze = MAX(spitze, AUDIO_PEAK())
+WEND
+IF messen THEN
+    PRINT "Bilder je Sekunde: "; FORMAT$(bilder / MAX(0.001, TIMER() - start), "%.1f")
+    IF mitTon THEN PRINT "Spitze im Mischer: "; FORMAT$(spitze, "%.2f")
+END IF
+IF mitTon THEN AUDIO_MUSIC_STOP()

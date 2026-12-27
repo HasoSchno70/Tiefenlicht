@@ -11,10 +11,10 @@ ends over a glowing meadow in the morning light. Every sound and every
 picture is computed: the program contains no recorded sound and no image
 file.
 
-**Watch it:** on a PC with [Drachenhauch](https://github.com/HasoSchno70/Drachenhauch), in the folder
-[examples/tiefenlicht](https://github.com/HasoSchno70/Drachenhauch/tree/main/examples/tiefenlicht),
-with `dhrt run main.dh`. A version for the browser is in the works and will
-come to this repository. The music is here already: [tiefenlicht.mp3](tiefenlicht.mp3)
+**▶ Watch it in your browser: https://hasoschno70.github.io/Tiefenlicht/**
+
+Click once to start (browsers only play sound after a click), put on
+headphones, ⛶ for full screen. The first load is about 20 MB.
 
 ![The whale among the stars](bilder/08_sterne.jpg)
 
@@ -48,9 +48,31 @@ come to this repository. The music is here already: [tiefenlicht.mp3](tiefenlich
   they read the same score as the instruments -- when the kick drum hits,
   which note of the theme is sounding, when a whale calls.
 
-At the first start the demo computes its music, on all processor cores at
-once. Scenes that run too slowly lower their quality by themselves.
+## Browser and PC
+
+On a PC the demo computes its music at the first start, on all processor
+cores at once. A browser has neither the cores nor the machine code for that,
+so this page brings the finished music along (`tiefenlicht.mp3`), written by
+the same program. The pictures are computed live here as well; in the browser
+the shoal has three thousand fish instead of five thousand, and scenes that
+run too slowly lower their quality by themselves. Before the first picture the
+browser compiles all scenes, which takes a few seconds.
+
+The original for the PC is part of Drachenhauch:
+[examples/tiefenlicht](https://github.com/HasoSchno70/Drachenhauch/tree/main/examples/tiefenlicht).
+
+## What is in this repository
+
+The browser version: the Drachenhauch runtime `dhrt` compiled to WebAssembly
+(`dhrt.wasm`, `dhrt.js`, `dhrt.data` with the shaders), the music and the
+source `program.dh`, which is compiled in the browser when the page starts.
+To try it locally, serve the folder with any static web server, e.g.
+`python -m http.server`, and open the page.
+
+The licences of the libraries contained in `dhrt.wasm` are listed in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ## License
 
-Either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your choice.
+Either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your choice. The
+libraries inside `dhrt.wasm` keep their own licences, see above.
